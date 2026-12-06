@@ -824,10 +824,11 @@ std::unique_ptr<Shape> shape_edges_fused(const Shape &s) {
   return wrap(edges_fused(s.shape, history));
 }
 
-// kind: 0 union, 1 subtraction, 2 intersection. `unify` merges faces and edges left on the same surface or curve.
-// `fuzzy`, if positive, treats geometry closer than that as coincident.
-std::unique_ptr<Operation> boolean_op(int32_t kind, const ShapeList &objects, const ShapeList &tools, bool unify,
-                                      double fuzzy) {
+namespace {
+
+// One run of OCCT's boolean: kind 0 union, 1 subtraction, 2 intersection.
+std::unique_ptr<BRepAlgoAPI_BooleanOperation> run_boolean(int32_t kind, const TopTools_ListOfShape &arguments,
+                                                          const TopTools_ListOfShape &tools, double fuzzy) {
   std::unique_ptr<BRepAlgoAPI_BooleanOperation> algo;
   switch (kind) {
     case 0: algo = std::make_unique<BRepAlgoAPI_Fuse>(); break;
@@ -835,23 +836,69 @@ std::unique_ptr<Operation> boolean_op(int32_t kind, const ShapeList &objects, co
     case 2: algo = std::make_unique<BRepAlgoAPI_Common>(); break;
     default: throw std::invalid_argument("bad boolean kind");
   }
-  TopTools_ListOfShape arguments = to_list(objects), tool_list = to_list(tools);
   algo->SetArguments(arguments);
-  algo->SetTools(tool_list);
+  algo->SetTools(tools);
   algo->SetNonDestructive(Standard_True);
   algo->SetRunParallel(Standard_False);
   if (fuzzy > 0) algo->SetFuzzyValue(fuzzy);
   algo->Build();
+  return algo;
+}
+
+}  // namespace
+
+// kind: 0 union, 1 subtraction, 2 intersection. `unify` merges faces and edges left on the same surface or curve.
+// `fuzzy`, if positive, treats geometry closer than that as coincident.
+std::unique_ptr<Operation> boolean_op(int32_t kind, const ShapeList &objects, const ShapeList &tools, bool unify,
+                                      double fuzzy) {
+  TopTools_ListOfShape arguments = to_list(objects), tool_list = to_list(tools);
+  TopTools_ListOfShape all = arguments;
+  for (const TopoDS_Shape &s : tool_list) all.Append(s);
+  std::unique_ptr<BRepAlgoAPI_BooleanOperation> algo = run_boolean(kind, arguments, tool_list, fuzzy);
   if (algo->HasErrors()) {
     std::ostringstream message;
     algo->DumpErrors(message);
     throw std::runtime_error("boolean: " + message.str());
   }
   auto op = std::make_unique<Operation>();
-  TopTools_ListOfShape all = arguments;
-  for (const TopoDS_Shape &s : tool_list) all.Append(s);
-  op->history = new BRepTools_History(all, *algo);
-  op->result = algo->Shape();
+  // OCCT intersects faces to tolerances fixed in model units, sized for models in millimetres; ours are in metres.
+  // Where a section is too fine for it at that scale, the boolean still finishes, with warnings and a wrong result:
+  // a rounded thread swept along a helix, whose flanks leave a bore's wall at 3° and 0.05 mm from their edge, isn't
+  // joined to the wall it is sunk 0.12 mm into, and both come back as they were, their new edges 11 mm out
+  // (asib/papr-enclosure-featurescript, generated/v72_enclosure.fs, feature 74). So a boolean that warns is run
+  // again a thousand times larger, as `sweep_op` sweeps along a spline, and that result, shrunk back, is the
+  // one used if OCCT built it without a warning. A fuzzy boolean is left as it is: its inputs are expected to
+  // coincide, which OCCT warns of with a right result, and larger it can come back clean and wrong (two kernels'
+  // copies of one part, compared in fs-fixtures: batch 048 c003 as sharing nothing).
+  if (fuzzy <= 0 && algo->HasWarnings()) {
+    gp_Trsf up;
+    up.SetScale(gp_Pnt(0, 0, 0), 1000.0);
+    // The inputs grow together, so that what they share they still share.
+    BRep_Builder builder;
+    TopoDS_Compound together;
+    builder.MakeCompound(together);
+    for (const TopoDS_Shape &s : all) builder.Add(together, s);
+    BRepBuilderAPI_Transform grow(together, up, Standard_True);
+    TopTools_ListOfShape big_arguments, big_tools, big_all;
+    for (const TopoDS_Shape &s : arguments) big_arguments.Append(grow.ModifiedShape(s));
+    for (const TopoDS_Shape &s : tool_list) big_tools.Append(grow.ModifiedShape(s));
+    big_all = big_arguments;
+    for (const TopoDS_Shape &s : big_tools) big_all.Append(s);
+    std::unique_ptr<BRepAlgoAPI_BooleanOperation> big = run_boolean(kind, big_arguments, big_tools, fuzzy * 1000.0);
+    if (!big->HasErrors() && !big->HasWarnings() && !big->Shape().IsNull()) {
+      BRepBuilderAPI_Transform shrink(big->Shape(), up.Inverted(), Standard_True);
+      TopTools_ListOfShape big_result;
+      big_result.Append(big->Shape());
+      op->history = new BRepTools_History(all, grow);
+      op->history->Merge(new BRepTools_History(big_all, *big));
+      op->history->Merge(new BRepTools_History(big_result, shrink));
+      op->result = shrink.Shape();
+    }
+  }
+  if (op->history.IsNull()) {
+    op->history = new BRepTools_History(all, *algo);
+    op->result = algo->Shape();
+  }
   if (unify) {
     // Faces merge only within shells: a boolean of sheets gives loose faces, so join those that share edges first.
     if (!TopExp_Explorer(op->result, TopAbs_SOLID).More() && TopExp_Explorer(op->result, TopAbs_FACE).More()) {
