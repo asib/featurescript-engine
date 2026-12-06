@@ -536,6 +536,13 @@ fn resolve(model: &Model, query: &Value) -> R<Vec<EntityRef>> {
                     if near(shape) {
                         return true;
                     }
+                    // A solid body contains the points inside it, which its distance to them doesn't show.
+                    if r.kind == EntityType::Body
+                        && model.bodies[r.body].body_type == crate::model::BodyType::Solid
+                        && shape.contains_point(point).unwrap_or(false)
+                    {
+                        return true;
+                    }
                     if r.kind != EntityType::Edge {
                         return false;
                     }
