@@ -233,8 +233,9 @@ fn resolve(model: &Model, query: &Value) -> R<Vec<EntityRef>> {
         "UNION" => {
             let subqueries = field(query, "subqueries").as_array().ok_or_else(|| error("qUnion: expected an array"))?;
             let mut out = Vec::new();
+            // Each with its own disambiguation data: std's features wrap a compressed query in a qUnion.
             for q in subqueries.iter() {
-                out.extend(resolve(model, q)?);
+                out.extend(evaluate(model, q)?);
             }
             out
         }
@@ -243,7 +244,7 @@ fn resolve(model: &Model, query: &Value) -> R<Vec<EntityRef>> {
                 field(query, "subqueries").as_array().ok_or_else(|| error("qIntersection: expected an array"))?;
             let mut out: Option<Vec<EntityRef>> = None;
             for q in subqueries.iter() {
-                let found: BTreeSet<EntityRef> = resolve(model, q)?.into_iter().collect();
+                let found: BTreeSet<EntityRef> = evaluate(model, q)?.into_iter().collect();
                 out = Some(match out {
                     None => found.into_iter().collect(),
                     Some(previous) => previous.into_iter().filter(|r| found.contains(r)).collect(),
@@ -518,7 +519,7 @@ fn resolve(model: &Model, query: &Value) -> R<Vec<EntityRef>> {
         "ATTRIBUTE_FILTER" => {
             let found = match field(query, "subquery") {
                 v if v.is_undefined() => model.everything(None),
-                v => resolve(model, v)?,
+                v => evaluate(model, v)?,
             };
             crate::attributes::filter(model, found, &crate::attributes::Wanted::of(query))
         }
@@ -528,7 +529,7 @@ fn resolve(model: &Model, query: &Value) -> R<Vec<EntityRef>> {
             let name = field(query, "name").as_str();
             let identity = match field(query, "identity") {
                 v if v.is_undefined() => None,
-                v => Some(resolve(model, v)?.first().map(|r| model.tid(*r))),
+                v => Some(evaluate(model, v)?.first().map(|r| model.tid(*r))),
             };
             let kind = if kind == "OP_HOLE_FACE" { EntityType::Face } else { EntityType::Edge };
             model
