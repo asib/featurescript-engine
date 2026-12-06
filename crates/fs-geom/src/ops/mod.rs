@@ -759,8 +759,72 @@ fn boolean(model: &mut Model, id: FeatureId, definition: &Value) -> R<Value> {
     // Without erasing imprinted edges, faces on one surface stay apart: a jog joins its stretched strip, already
     // split where its bends go, to the rest of the plate this way (batch 013).
     let unify = values::opt_bool(definition, "eraseImprintedEdges")?.unwrap_or(true);
-    boolean_bodies_with(model, id, kind, per_target, targets, tools, keep_tools, unify)?;
+    let grouping = values::opt_bool(definition, "targetsAndToolsNeedGrouping")?.unwrap_or(false);
+    boolean_bodies_with(model, id, kind, per_target, targets, tools, keep_tools, unify, grouping)?;
     Ok(Value::UNDEFINED)
+}
+
+/// A feature's union of new bodies with the bodies in its scope (std's `targetsAndToolsNeedGrouping`, as an extrude
+/// adding): each tool joins the targets it touches, and through them nothing more. Targets that only touch each other
+/// stay apart, and targets no tool touches are left as they were: V72's cover sits on its case, and a boss added to
+/// the cover leaves the case alone (asib/papr-enclosure-featurescript, generated/v72_enclosure.fs). Tools touching
+/// each other join too. Each group lists its targets first, so the result keeps a target's identity; groups of one
+/// body are left out.
+fn contact_groups(model: &Model, targets: &[usize], tools: &[usize]) -> Vec<Vec<usize>> {
+    const TOUCH: f64 = 1e-8;
+    let tools: Vec<usize> = tools.iter().copied().filter(|t| !targets.contains(t)).collect();
+    let bodies: Vec<usize> = targets.iter().chain(tools.iter()).copied().collect();
+    let boxes: Vec<Option<occt::Box3>> =
+        bodies.iter().map(|&b| model.bodies[b].shape.bounding_box(false).ok().filter(|x| !x.empty)).collect();
+    let touch = |i: usize, j: usize| -> bool {
+        if let (Some(a), Some(b)) = (&boxes[i], &boxes[j]) {
+            let apart = a.min.x > b.max.x + TOUCH
+                || b.min.x > a.max.x + TOUCH
+                || a.min.y > b.max.y + TOUCH
+                || b.min.y > a.max.y + TOUCH
+                || a.min.z > b.max.z + TOUCH
+                || b.min.z > a.max.z + TOUCH;
+            if apart {
+                return false;
+            }
+        }
+        let (a, b) = (&model.bodies[bodies[i]].shape, &model.bodies[bodies[j]].shape);
+        a.distance(b).is_ok_and(|d| d.distance <= TOUCH)
+    };
+    // Union-find over the bodies; a tool links to the targets and tools it touches.
+    let mut parent: Vec<usize> = (0..bodies.len()).collect();
+    fn root(parent: &mut [usize], mut i: usize) -> usize {
+        while parent[i] != i {
+            parent[i] = parent[parent[i]];
+            i = parent[i];
+        }
+        i
+    }
+    let first_tool = targets.len();
+    for i in first_tool..bodies.len() {
+        for j in 0..bodies.len() {
+            if j == i || (j >= first_tool && j < i) || !touch(i, j) {
+                continue;
+            }
+            let (a, b) = (root(&mut parent, i), root(&mut parent, j));
+            if a != b {
+                parent[a] = b;
+            }
+        }
+    }
+    let mut groups: Vec<(usize, Vec<usize>)> = Vec::new();
+    for i in 0..bodies.len() {
+        let r = root(&mut parent, i);
+        match groups.iter_mut().find(|(g, _)| *g == r) {
+            Some((_, members)) => members.push(bodies[i]),
+            None => groups.push((r, vec![bodies[i]])),
+        }
+    }
+    groups
+        .into_iter()
+        .map(|(_, members)| members)
+        .filter(|members| members.len() > 1 && members.iter().any(|b| tools.contains(b)))
+        .collect()
 }
 
 /// A boolean of bodies: all of them together, or (`per_target`) the tools with each target separately. The results
@@ -785,10 +849,11 @@ pub(crate) fn boolean_bodies(
     tools: Vec<usize>,
     keep_tools: bool,
 ) -> R<()> {
-    boolean_bodies_with(model, id, kind, per_target, targets, tools, keep_tools, true)
+    boolean_bodies_with(model, id, kind, per_target, targets, tools, keep_tools, true, false)
 }
 
-/// As [`boolean_bodies`]; with `unify`, faces and edges left on one surface or curve are merged.
+/// As [`boolean_bodies`]; with `unify`, faces and edges left on one surface or curve are merged. With `grouping`
+/// (`targetsAndToolsNeedGrouping`), a union joins each tool only to the targets it touches ([`contact_groups`]).
 #[allow(clippy::too_many_arguments)]
 fn boolean_bodies_with(
     model: &mut Model,
@@ -799,6 +864,7 @@ fn boolean_bodies_with(
     tools: Vec<usize>,
     keep_tools: bool,
     unify: bool,
+    grouping: bool,
 ) -> R<()> {
     let default = Info::new(id);
     let shapes = |bodies: &[usize]| -> Vec<Shape> { bodies.iter().map(|&b| model.bodies[b].shape.clone()).collect() };
@@ -817,6 +883,11 @@ fn boolean_bodies_with(
         }
         if !keep_tools {
             consumed.extend(&tools);
+        }
+    } else if grouping && kind == BooleanKind::Union {
+        for inputs in contact_groups(model, &targets, &tools) {
+            groups.push((inputs.clone(), vec![inputs[0]], inputs[1..].to_vec()));
+            consumed.extend(&inputs);
         }
     } else {
         let mut inputs = targets.clone();
