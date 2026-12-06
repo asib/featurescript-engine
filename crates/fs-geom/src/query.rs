@@ -96,6 +96,30 @@ fn disambiguate(model: &Model, query: &Value, found: Vec<EntityRef>) -> R<Vec<En
     let Some(data) = field(query, "disambiguationData").as_array() else { return Ok(found) };
     let mut found = found;
     for entry in data.iter() {
+        // A swept body by the profile edges it was swept from: of several bodies, those the edges touch. Bodies
+        // swept from regions that don't touch each other are separate; those from touching regions are one.
+        if field(entry, "disambiguationType").as_str() == Some("ORIGINAL_DEPENDENCY")
+            && found.len() > 1
+            && found.iter().all(|r| r.kind == EntityType::Body)
+        {
+            let mut originals = Vec::new();
+            for q in field(entry, "originals").as_array().map(|a| a.to_vec()).unwrap_or_default() {
+                originals.extend(evaluate(model, &q)?);
+            }
+            let touching: Vec<EntityRef> = found
+                .iter()
+                .copied()
+                .filter(|&body| {
+                    originals.iter().any(|&o| {
+                        model.shape(body).distance(model.shape(o)).is_ok_and(|d| d.distance <= CONTAINS_TOLERANCE)
+                    })
+                })
+                .collect();
+            if !touching.is_empty() {
+                found = touching;
+            }
+            continue;
+        }
         if field(entry, "disambiguationType").as_str() != Some("TOPOLOGY") {
             continue;
         }
@@ -693,6 +717,23 @@ fn resolve(model: &Model, query: &Value) -> R<Vec<EntityRef>> {
                     info.is_created_by(&feature) && info.cap.is_none()
                 })
                 .collect()
+        }
+        // The bodies an extrude, revolve or sweep made, as a compressed query names them (a merge scope picking a
+        // body an earlier extrude made): the operation's id is its feature's with the kernel operation's name added
+        // (`F….opExtrude`), so a feature's own bodies answer it. Its ORIGINAL_DEPENDENCY data, the profile edges the
+        // body was swept from, narrows several bodies to those the edges touch (`disambiguate`).
+        "SWEPT_BODY" => {
+            let operation = operation_id(query, "swept body query")?;
+            let made = |feature: &[std::rc::Rc<str>]| -> Vec<EntityRef> {
+                visible(model, model.everything(Some(EntityType::Body)))
+                    .into_iter()
+                    .filter(|r| model.info(*r).is_created_by(feature))
+                    .collect()
+            };
+            match made(&operation) {
+                found if !found.is_empty() || operation.len() < 2 => found,
+                _ => made(&operation[..operation.len() - 1]),
+            }
         }
         // The bodies in composite parts, and the composite parts containing bodies.
         "CONTAINED_IN_COMPOSITE" => {
