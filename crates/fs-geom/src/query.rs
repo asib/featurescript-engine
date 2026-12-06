@@ -96,8 +96,9 @@ fn disambiguate(model: &Model, query: &Value, found: Vec<EntityRef>) -> R<Vec<En
     let Some(data) = field(query, "disambiguationData").as_array() else { return Ok(found) };
     let mut found = found;
     for entry in data.iter() {
-        // A swept body by the profile edges it was swept from: of several bodies, those the edges touch. Bodies
-        // swept from regions that don't touch each other are separate; those from touching regions are one.
+        // A swept body by the profile edges it was swept from: of several bodies, those made from one of the
+        // edges. Bodies swept from regions that don't touch each other are separate; those from touching regions
+        // are one.
         if field(entry, "disambiguationType").as_str() == Some("ORIGINAL_DEPENDENCY")
             && found.len() > 1
             && found.iter().all(|r| r.kind == EntityType::Body)
@@ -106,6 +107,37 @@ fn disambiguate(model: &Model, query: &Value, found: Vec<EntityRef>) -> R<Vec<En
             for q in field(entry, "originals").as_array().map(|a| a.to_vec()).unwrap_or_default() {
                 originals.extend(evaluate(model, &q)?);
             }
+            // By descent, wherever the bodies have been moved since: a profile's edges are its sketch's regions',
+            // which lie on the sketch's curves the data names.
+            let mut sources: BTreeSet<crate::model::Tid> = originals.iter().map(|&o| model.tid(o)).collect();
+            let mut sketches: Vec<Vec<std::rc::Rc<str>>> = Vec::new();
+            for &o in &originals {
+                let mut sketch = model.info(o).created_by.to_vec();
+                if sketch.last().is_some_and(|last| matches!(&**last, "wireOp" | "imprint")) {
+                    sketch.pop();
+                }
+                if !sketches.contains(&sketch) {
+                    sketches.push(sketch);
+                }
+            }
+            for sketch in &sketches {
+                sources.extend(imprints_of(model, sketch, &originals).into_iter().map(|r| model.tid(r)));
+            }
+            let descended: Vec<EntityRef> = found
+                .iter()
+                .copied()
+                .filter(|r| {
+                    let body = &model.bodies[r.body];
+                    [EntityType::Face, EntityType::Edge, EntityType::Vertex].iter().any(|&kind| {
+                        body.entities(kind).iter().any(|e| e.ancestry.all.iter().any(|t| sources.contains(t)))
+                    })
+                })
+                .collect();
+            if !descended.is_empty() {
+                found = descended;
+                continue;
+            }
+            // Bodies that don't say what they were made from: those the edges touch.
             let touching: Vec<EntityRef> = found
                 .iter()
                 .copied()
@@ -722,7 +754,7 @@ fn resolve(model: &Model, query: &Value) -> R<Vec<EntityRef>> {
         // The bodies an extrude, revolve or sweep made, as a compressed query names them (a merge scope picking a
         // body an earlier extrude made): the operation's id is its feature's with the kernel operation's name added
         // (`F….opExtrude`), so a feature's own bodies answer it. Its ORIGINAL_DEPENDENCY data, the profile edges the
-        // body was swept from, narrows several bodies to those the edges touch (`disambiguate`).
+        // body was swept from, narrows several bodies to those made from the edges (`disambiguate`).
         "SWEPT_BODY" => {
             let operation = operation_id(query, "swept body query")?;
             let made = |feature: &[std::rc::Rc<str>]| -> Vec<EntityRef> {
