@@ -1542,7 +1542,45 @@ void write_step(const ShapeList &shapes, const rust::Vec<rust::String> &names, r
   XCAFApp_Application::GetApplication()->Close(document);
 }
 
-// Reads every MANIFOLD_SOLID_BREP of a STEP file, in metres, with the name written on it.
+namespace {
+
+// A solid without the faces OCCT's reader left with no boundary, and without the shells that leaves empty. Such a
+// face would be its whole surface, and a plane's box has no end. (OCCT's healing strips the boundary from faces a
+// few micrometres across: the lettering on a relay in the PAPR enclosure's boards, eight of its 527 faces.)
+TopoDS_Shape without_unbounded_faces(const TopoDS_Shape &solid) {
+  Handle(BRepTools_ReShape) reshape = new BRepTools_ReShape;
+  bool found = false;
+  for (TopExp_Explorer shell(solid, TopAbs_SHELL); shell.More(); shell.Next()) {
+    bool kept = false;
+    for (TopExp_Explorer face(shell.Current(), TopAbs_FACE); face.More(); face.Next()) {
+      if (TopExp_Explorer(face.Current(), TopAbs_WIRE).More()) {
+        kept = true;
+        continue;
+      }
+      reshape->Remove(face.Current());
+      found = true;
+    }
+    if (!kept) reshape->Remove(shell.Current());
+  }
+  return found ? reshape->Apply(solid) : solid;
+}
+
+// Every solid under a shape the reader transferred, where the file's assembly puts it: a component used twice is
+// found twice, each with its own placement.
+void placed_solids(const TopoDS_Shape &shape, std::vector<TopoDS_Shape> &out) {
+  if (shape.ShapeType() == TopAbs_SOLID) {
+    out.push_back(shape);
+    return;
+  }
+  if (shape.ShapeType() > TopAbs_SOLID) return;
+  for (TopoDS_Iterator it(shape); it.More(); it.Next()) placed_solids(it.Value(), out);
+}
+
+}  // namespace
+
+// Reads every MANIFOLD_SOLID_BREP of a STEP file, in metres, with the name written on it, in the file's order. In an
+// assembly each is read once for every place the assembly puts it, as Onshape's import brings in an assembly's parts
+// (a KiCad board's resistor, one solid used five times, is five parts, each in its place).
 std::unique_ptr<ShapeList> read_step(rust::Str path, rust::Vec<rust::String> &names) {
   ONE_STEP_AT_A_TIME;
   quiet();
@@ -1551,6 +1589,8 @@ std::unique_ptr<ShapeList> read_step(rust::Str path, rust::Vec<rust::String> &na
   // The system unit is in millimetres, and setting it only takes effect once a file is loaded.
   reader.SetSystemLengthUnit(1000.0);
   reader.TransferRoots();
+  std::vector<TopoDS_Shape> placed;
+  for (int i = 1; i <= reader.NbShapes(); ++i) placed_solids(reader.Shape(i), placed);
   Handle(Transfer_TransientProcess) process = reader.WS()->TransferReader()->TransientProcess();
   Handle(Interface_InterfaceModel) model = reader.Model();
   auto out = std::make_unique<ShapeList>();
@@ -1559,8 +1599,20 @@ std::unique_ptr<ShapeList> read_step(rust::Str path, rust::Vec<rust::String> &na
     if (brep.IsNull()) continue;
     TopoDS_Shape shape = TransferBRep::ShapeResult(process, brep);
     if (shape.IsNull()) continue;
-    out->shapes.push_back(shape);
-    names.push_back(brep->Name().IsNull() ? "" : brep->Name()->ToCString());
+    const std::string name = brep->Name().IsNull() ? "" : brep->Name()->ToCString();
+    // Where the assembly puts this solid. One it puts nowhere is read as it is written.
+    std::vector<TopoDS_Shape> found;
+    for (const TopoDS_Shape &solid : placed)
+      if (solid.IsPartner(shape)) found.push_back(solid);
+    if (found.empty()) found.push_back(shape);
+    for (const TopoDS_Shape &solid : found) {
+      // A placed solid gets geometry of its own, so no two parts share faces.
+      TopoDS_Shape part = solid;
+      if (!solid.Location().IsIdentity() || found.size() > 1)
+        part = BRepBuilderAPI_Transform(solid.Located(TopLoc_Location()), solid.Location().Transformation(), Standard_True).Shape();
+      out->shapes.push_back(without_unbounded_faces(part));
+      names.push_back(name);
+    }
   }
   return out;
 }
