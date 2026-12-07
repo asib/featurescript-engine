@@ -275,7 +275,7 @@ mod ffi {
         fn revolve(profile: &Shape, axis: Axis, angle: f64) -> Result<UniquePtr<Operation>>;
         fn make_sphere(center: Vec3, radius: f64) -> Result<UniquePtr<Shape>>;
         fn split_op(objects: &ShapeList, tools: &ShapeList) -> Result<UniquePtr<Operation>>;
-        fn fillet_op(solid: &Shape, edges: &ShapeList, radius: f64) -> Result<UniquePtr<Operation>>;
+        fn fillet_op(solid: &Shape, edges: &ShapeList, radius: f64, carry_on: bool) -> Result<UniquePtr<Operation>>;
         fn chamfer_by_ball_op(solid: &Shape, edges: &ShapeList, width: f64) -> Result<UniquePtr<Operation>>;
         fn chamfer_by_offsets_op(solid: &Shape, edges: &ShapeList, firsts: &ShapeList, off1: f64, off2: f64) -> Result<UniquePtr<Operation>>;
         #[allow(clippy::too_many_arguments)]
@@ -299,6 +299,7 @@ mod ffi {
             kind: i32,
             d1: f64,
             d2: f64,
+            carry_on: bool,
         ) -> Result<UniquePtr<Operation>>;
         fn variable_fillet_op(
             solid: &Shape,
@@ -1356,8 +1357,10 @@ pub fn sampled_fillet(solid: &Shape, edges: &[Shape], p0: &[Vec3], radii: &[f64]
     Ok(Operation(ffi::sampled_fillet_op(&solid.0, &to_list(edges), p0, radii, count)?))
 }
 
-pub fn fillet(solid: &Shape, edges: &[Shape], radius: f64) -> Result<Operation> {
-    Ok(Operation(ffi::fillet_op(&solid.0, &to_list(edges), radius)?))
+/// OCCT carries a fillet on along the edges tangent to those given. With `carry_on` false only the edges given are
+/// rounded, as `opFillet` rounds them without `tangentPropagation`.
+pub fn fillet(solid: &Shape, edges: &[Shape], radius: f64, carry_on: bool) -> Result<Operation> {
+    Ok(Operation(ffi::fillet_op(&solid.0, &to_list(edges), radius, carry_on)?))
 }
 
 /// How a chamfer is sized.
@@ -1432,13 +1435,15 @@ pub fn section_blend(
     if op.is_null() { None } else { Some(Operation(op)) }
 }
 
-pub fn chamfer(solid: &Shape, edges: &[Shape], faces: &[Shape], kind: Chamfer) -> Result<Operation> {
+/// Chamfers edges of a solid. OCCT carries a chamfer on along the edges tangent to those given. With `carry_on` false
+/// only the edges given are chamfered, as `opChamfer` chamfers them without `tangentPropagation`.
+pub fn chamfer(solid: &Shape, edges: &[Shape], faces: &[Shape], kind: Chamfer, carry_on: bool) -> Result<Operation> {
     let (k, d1, d2) = match kind {
         Chamfer::Equal(d) => (0, d, 0.0),
         Chamfer::TwoDistances(a, b) => (1, a, b),
         Chamfer::DistanceAngle(d, a) => (2, d, a),
     };
-    Ok(Operation(ffi::chamfer_op(&solid.0, &to_list(edges), &to_list(faces), k, d1, d2)?))
+    Ok(Operation(ffi::chamfer_op(&solid.0, &to_list(edges), &to_list(faces), k, d1, d2, carry_on)?))
 }
 
 /// Shells a solid, removing `faces`: `thickness` positive outward, negative inward.

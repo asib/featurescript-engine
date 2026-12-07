@@ -88,6 +88,7 @@
 #include <ShapeFix_ShapeTolerance.hxx>
 #include <BRepBuilderAPI_MakeSolid.hxx>
 #include <BRepBuilderAPI_NurbsConvert.hxx>
+#include <BRepFilletAPI_LocalOperation.hxx>
 #include <BRepFilletAPI_MakeChamfer.hxx>
 #include <BRepFilletAPI_MakeFillet.hxx>
 #include <BRepLProp_SLProps.hxx>
@@ -489,22 +490,27 @@ gp_Dir normal_at(const TopoDS_Face &face, const gp_Pnt &p) {
   return n;
 }
 
-// A circular fillet, each edge's rounding a tool of its own: the region between the edge's two faces and the ball
-// rolled along the edge, its cross section the corner between the feet on the faces and the ball's arc, carried along
+// A circular fillet of radius `r` (`kind` 0) or an equal chamfer with its feet `r` from the edge (`kind` 1), each
+// edge's blend a tool of its own: the region between the edge's two faces and the ball rolled along the edge (or the
+// chamfer's flat), its cross section the corner between the feet on the faces and what joins the feet, carried along
 // the edge. The tools are cut from the solid (convex edges) or added to it (concave ones), so roundings meeting at a
 // corner meet along where they cross, as Onshape's do (batch 147 c004: a drafted pocket's floor, where OCCT patches
 // some corners). An edge is a straight line between planes, or a circle between a plane square to the circle's axis
-// and a cylinder about that axis. At each end of its edge a tool does one of three things:
+// and a cylinder about that axis. At each end of its edge a tool does one of four things:
 // - where another edge given carries straight on between faces lying the same way, both tools stop in the cross
 //   section there (a slot's rim, lines and arcs in turn);
-// - where a face carries one of the edge's faces smoothly on and meets the other in an edge bending the other way
-//   from this edge, the edge's face ends at a wall: the tool stops at the vertex and is cut back by the wall's plane
-//   (the top of a tab whose flared side meets the wall it stands on: the fillet's torus ends on the wall);
+// - where a face carries one of the edge's faces smoothly on and meets the other in an edge bulging as this edge
+//   does, the edge carries on without being given: the tool runs on past the vertex until the cross section has left
+//   the solid, as Onshape runs a blend out where OCCT would follow the tangent edges (the foot of a tab whose flared
+//   side meets the wall it stands on: the chamfer's cone carries on under the wall);
+// - where such a face meets the other in an edge bending the other way, the edge's face ends at a wall: the tool
+//   stops at the vertex and is cut back by the wall's plane (the same tab's top: the fillet's torus ends on the wall);
 // - elsewhere the tool is carried past the end and cut back by the planes of the other faces there, on the side the
 //   edge is.
-// Null if an edge is of neither sort, three edges given meet at a vertex, a face to cut back by isn't a plane, or
-// what's left isn't one valid solid.
-std::unique_ptr<Operation> fillet_by_tools(const TopoDS_Shape &solid, const TopTools_ListOfShape &edges, double r) {
+// Null if an edge is of neither kind, three edges given meet at a vertex, a face to cut back by isn't a plane, a tool
+// never leaves the solid, or what's left isn't one valid solid.
+std::unique_ptr<Operation> blend_by_tools(const TopoDS_Shape &solid, const TopTools_ListOfShape &edges, int kind,
+                                          double r) {
   try {
     TopTools_IndexedDataMapOfShapeListOfShape edge_faces, vertex_faces, vertex_edges;
     TopExp::MapShapesAndUniqueAncestors(solid, TopAbs_EDGE, TopAbs_FACE, edge_faces);
@@ -577,24 +583,46 @@ std::unique_ptr<Operation> fillet_by_tools(const TopoDS_Shape &solid, const TopT
       const gp_Vec sum = n1 + n2;
       if (sum.Magnitude() < 1e-9) return nullptr;
       const bool convex = bulges(m, n1, n2);
-      // The cross section at the edge's middle: the corner, a foot on each face, and the middle of the ball's arc
-      // between the feet.
-      const double half = n1.Angle(n2) / 2;
-      const gp_Vec towards = (convex ? -1.0 : 1.0) * sum.Normalized();
-      const gp_Pnt centre = m.Translated(towards * (r / std::cos(half)));
-      const double sign = convex ? 1.0 : -1.0;
-      const gp_Pnt foot1 = centre.Translated(n1 * (sign * r)), foot2 = centre.Translated(n2 * (sign * r));
-      const gp_Pnt crown = centre.Translated(-towards * r);
+      // The cross section at the edge's middle: the corner, a foot on each face, and for a fillet the middle of the
+      // ball's arc between the feet.
+      gp_Pnt foot1, foot2, crown;
+      if (kind == 0) {
+        const double half = n1.Angle(n2) / 2;
+        const gp_Vec towards = (convex ? -1.0 : 1.0) * sum.Normalized();
+        const gp_Pnt centre = m.Translated(towards * (r / std::cos(half)));
+        const double sign = convex ? 1.0 : -1.0;
+        foot1 = centre.Translated(n1 * (sign * r));
+        foot2 = centre.Translated(n2 * (sign * r));
+        crown = centre.Translated(-towards * r);
+      } else {
+        const double sign = convex ? -1.0 : 1.0;
+        foot1 = m.Translated((n2 - n1 * n2.Dot(n1)).Normalized() * (sign * r));
+        foot2 = m.Translated((n1 - n2 * n1.Dot(n2)).Normalized() * (sign * r));
+        crown = gp_Pnt((foot1.XYZ() + foot2.XYZ()) / 2);
+      }
       auto section_at = [&](const gp_Trsf &t) -> TopoDS_Shape {
         const gp_Pnt e0 = m.Transformed(t), g1 = foot1.Transformed(t), g2 = foot2.Transformed(t);
         BRepBuilderAPI_MakeWire wire;
         wire.Add(BRepBuilderAPI_MakeEdge(e0, g1).Edge());
-        Handle(Geom_TrimmedCurve) arc = GC_MakeArcOfCircle(g1, crown.Transformed(t), g2).Value();
-        wire.Add(BRepBuilderAPI_MakeEdge(arc).Edge());
+        if (kind == 0) {
+          Handle(Geom_TrimmedCurve) arc = GC_MakeArcOfCircle(g1, crown.Transformed(t), g2).Value();
+          wire.Add(BRepBuilderAPI_MakeEdge(arc).Edge());
+        } else {
+          wire.Add(BRepBuilderAPI_MakeEdge(g1, g2).Edge());
+        }
         wire.Add(BRepBuilderAPI_MakeEdge(g2, e0).Edge());
         if (!wire.IsDone()) return TopoDS_Shape();
         BRepBuilderAPI_MakeFace face(wire.Wire(), Standard_True);
         return face.IsDone() ? TopoDS_Shape(face.Face()) : TopoDS_Shape();
+      };
+      // Whether the cross section, so placed, has left the solid: none of these points inside the section is in
+      // the solid.
+      auto left = [&](const gp_Trsf &t) {
+        const gp_Vec v1(m, foot1), v2(m, foot2), h = (v1 + v2) / 2;
+        for (const gp_Vec &v : {h * 0.5, h * 0.1, v1 * 0.7 + v2 * 0.02, v2 * 0.7 + v1 * 0.02})
+          if (BRepClass3d_SolidClassifier(solid, m.Translated(v).Transformed(t), 1e-9).State() == TopAbs_IN)
+            return false;
+        return true;
       };
       // A line's section is carried along the line by a distance, a circle's round the axis by an angle: `turn` is
       // the carrying per unit of length along the edge.
@@ -619,9 +647,11 @@ std::unique_ptr<Operation> fillet_by_tools(const TopoDS_Shape &solid, const TopT
       };
       const bool closed = !line && a.Distance(b) < 1e-9 && std::abs(span - 2 * M_PI) < 1e-9;
       const double margin = 4 * r + length;
-      // Each end: how far the tool is carried past the end, and the planes to cut the tool back by.
+      // Each end: how far the tool is carried past the end (and at most), whether the tool must run out of the solid
+      // there, and the planes to cut the tool back by.
       struct End {
-        double past = 0;
+        double past = 0, most = 0;
+        bool runs_out = false;
         std::vector<gp_Pln> planes;
       };
       End ends[2];
@@ -633,6 +663,7 @@ std::unique_ptr<Operation> fillet_by_tools(const TopoDS_Shape &solid, const TopT
           if (BRep_Tool::Pnt(TopoDS::Vertex(v.Current())).Distance(point) < 1e-9) vertex = TopoDS::Vertex(v.Current());
         const TopTools_ListOfShape *around = vertex.IsNull() ? nullptr : vertex_faces.Seek(vertex);
         if (around == nullptr) return nullptr;
+        end.most = line ? 8 * margin : std::max(0.0, (2 * M_PI - span) / 2 - 1e-3);
         const Sides here = sides_at(edge, vertex);
         bool joined = false, corner = false;
         for (const TopoDS_Shape &other : vertex_edges.FindFromKey(vertex)) {
@@ -644,17 +675,17 @@ std::unique_ptr<Operation> fillet_by_tools(const TopoDS_Shape &solid, const TopT
           if (same && here.along.IsParallel(there.along, flat)) joined = true;
         }
         if (joined) continue;
-        end.past = line ? 4 * r + length / 2 : std::min(4 * r * turn, std::max(0.0, (2 * M_PI - span) / 2 - 1e-3));
+        end.past = line ? 4 * r + length / 2 : std::min(4 * r * turn, end.most);
         for (const TopoDS_Shape &g : *around) {
           if (g.IsSame(f1) || g.IsSame(f2)) continue;
           const TopoDS_Face &face = TopoDS::Face(g);
           const gp_Vec ng(normal_at(face, point));
           const bool on1 = ng.IsEqual(here.n1, 1e-9, flat), on2 = ng.IsEqual(here.n2, 1e-9, flat);
           if (!corner && (on1 || on2)) {
-            // This face carries one of the edge's faces smoothly on. Its edge at the vertex with the edge's other
-            // face, bending the other way from this edge: a wall the other face ends at.
+            // This face carries one of the edge's faces smoothly on: its edge at the vertex with the edge's other
+            // face says which of the two cases this is.
             const TopoDS_Face &across = on1 ? f2 : f1;
-            bool wall_here = false;
+            bool found = false, same = false;
             for (const TopoDS_Shape &other : vertex_edges.FindFromKey(vertex)) {
               const TopTools_ListOfShape &pair = edge_faces.FindFromKey(other);
               if (other.IsSame(edge) || pair.Size() != 2) continue;
@@ -667,9 +698,16 @@ std::unique_ptr<Operation> fillet_by_tools(const TopoDS_Shape &solid, const TopT
                                      ? next.LastParameter()
                                      : next.FirstParameter();
               const gp_Pnt near = next.Value(here_at + (far - here_at) * 0.05);
-              wall_here = bulges(near, gp_Vec(normal_at(face, near)), gp_Vec(normal_at(across, near))) != convex;
+              same = bulges(near, gp_Vec(normal_at(face, near)), gp_Vec(normal_at(across, near))) == convex;
+              found = true;
             }
-            if (wall_here) {
+            if (found && same) {
+              // (A tool to add would have nothing to run out of.)
+              if (!convex) return nullptr;
+              end.runs_out = true;
+              continue;
+            }
+            if (found) {
               BRepAdaptor_Surface wall(face);
               if (wall.GetType() != GeomAbs_Plane) return nullptr;
               end.planes.push_back(wall.Plane());
@@ -682,12 +720,23 @@ std::unique_ptr<Operation> fillet_by_tools(const TopoDS_Shape &solid, const TopT
           end.planes.push_back(other.Plane());
         }
       }
-      const double from = -(span / 2 + ends[0].past), through = span + ends[0].past + ends[1].past;
-      const TopoDS_Shape section = section_at(carried(from));
-      if (section.IsNull()) return nullptr;
       TopoDS_Shape tool;
-      if (line) tool = BRepPrimAPI_MakePrism(section, d * through).Shape();
-      else tool = BRepPrimAPI_MakeRevol(section, axis, closed ? 2 * M_PI : through).Shape();
+      for (;;) {
+        const double from = -(span / 2 + ends[0].past), through = span + ends[0].past + ends[1].past;
+        const TopoDS_Shape section = section_at(carried(from));
+        if (section.IsNull()) return nullptr;
+        if (line) tool = BRepPrimAPI_MakePrism(section, d * through).Shape();
+        else tool = BRepPrimAPI_MakeRevol(section, axis, closed ? 2 * M_PI : through).Shape();
+        bool again = false;
+        for (int at = 0; at < 2; ++at) {
+          End &end = ends[at];
+          if (!end.runs_out || left(carried(at == 0 ? from : from + through))) continue;
+          if (end.past >= end.most) return nullptr;
+          end.past = std::min(2 * end.past, end.most);
+          again = true;
+        }
+        if (!again) break;
+      }
       // Cut back by the planes at each end, keeping the side the edge is on.
       for (const End &end : ends)
         for (const gp_Pln &plane : end.planes) {
@@ -736,13 +785,22 @@ std::unique_ptr<Operation> fillet_by_tools(const TopoDS_Shape &solid, const TopT
   }
 }
 
-// Whether OCCT has carried a fillet on along edges tangent to those given.
-bool carried_on(const BRepFilletAPI_MakeFillet &maker, const std::vector<TopoDS_Shape> &edges) {
-  TopTools_MapOfShape given;
-  for (const TopoDS_Shape &e : edges) given.Add(e);
+// The edges OCCT is to blend: those given, and the edges tangent to them that OCCT has carried the blend on along.
+std::vector<TopoDS_Shape> contour_edges(const BRepFilletAPI_LocalOperation &maker) {
+  std::vector<TopoDS_Shape> found;
+  TopTools_MapOfShape seen;
   for (int contour = 1; contour <= maker.NbContours(); ++contour)
     for (int i = 1; i <= maker.NbEdges(contour); ++i)
-      if (!given.Contains(maker.Edge(contour, i))) return true;
+      if (seen.Add(maker.Edge(contour, i))) found.push_back(maker.Edge(contour, i));
+  return found;
+}
+
+// Whether OCCT has carried a fillet or chamfer on along edges tangent to those given.
+bool carried_on(const BRepFilletAPI_LocalOperation &maker, const std::vector<TopoDS_Shape> &edges) {
+  TopTools_MapOfShape given;
+  for (const TopoDS_Shape &e : edges) given.Add(e);
+  for (const TopoDS_Shape &e : contour_edges(maker))
+    if (!given.Contains(e)) return true;
   return false;
 }
 
@@ -750,18 +808,19 @@ bool carried_on(const BRepFilletAPI_MakeFillet &maker, const std::vector<TopoDS_
 
 // Rounds edges of a solid with a constant radius. Where OCCT's fillet comes out with edges far out of tolerance
 // (round a cross hole's mouth, two lopsided faces with edges 0.7 mm out, batch 125 c008), closed edges are rounded
-// as part of the solid's morphological opening instead. Where OCCT's fillet fails, each edge is rounded by a tool of
-// its own.
-std::unique_ptr<Operation> fillet_op(const Shape &solid, const ShapeList &edges, double radius) {
+// as part of the solid's morphological opening instead. OCCT carries a fillet on along the edges tangent to those
+// given: unless `carry_on`, each edge given is rounded by a tool of its own, as is each edge of a fillet OCCT fails
+// at.
+std::unique_ptr<Operation> fillet_op(const Shape &solid, const ShapeList &edges, double radius, bool carry_on) {
   // A copy first: a fillet gone wrong can leave the solid it was given damaged.
   BRepBuilderAPI_Copy copier(solid.shape, Standard_True);
-  auto copied_edges = [&] {
-    TopTools_ListOfShape copied;
-    for (const TopoDS_Shape &e : edges.shapes) {
+  auto copied = [&](const std::vector<TopoDS_Shape> &originals) {
+    TopTools_ListOfShape copies;
+    for (const TopoDS_Shape &e : originals) {
       const TopTools_ListOfShape &images = copier.Modified(e);
-      copied.Append(images.IsEmpty() ? e : images.First());
+      copies.Append(images.IsEmpty() ? e : images.First());
     }
-    return copied;
+    return copies;
   };
   auto of_copy = [&](std::unique_ptr<Operation> op) {
     if (op) {
@@ -773,9 +832,17 @@ std::unique_ptr<Operation> fillet_op(const Shape &solid, const ShapeList &edges,
   };
   BRepFilletAPI_MakeFillet maker(solid.shape);
   for (const TopoDS_Shape &e : edges.shapes) maker.Add(radius, TopoDS::Edge(e));
-  // OCCT carries a fillet on along the edges tangent to those given, which the tools don't: they are only for a
-  // fillet of just the edges given.
-  const bool as_given = !carried_on(maker, edges.shapes);
+  // The edges to round: those given, and with `carry_on` the edges OCCT has carried the fillet on along.
+  std::vector<TopoDS_Shape> rounded = carry_on ? contour_edges(maker) : edges.shapes;
+  if (rounded.empty()) rounded = edges.shapes;
+  bool tooled = false;
+  auto by_tools = [&]() -> std::unique_ptr<Operation> {
+    if (tooled) return nullptr;
+    tooled = true;
+    return of_copy(blend_by_tools(copier.Shape(), copied(rounded), 0, radius));
+  };
+  if (!carry_on && carried_on(maker, edges.shapes))
+    if (std::unique_ptr<Operation> op = by_tools()) return op;
   bool done = false;
   try {
     maker.Build();
@@ -783,8 +850,7 @@ std::unique_ptr<Operation> fillet_op(const Shape &solid, const ShapeList &edges,
   } catch (const Standard_Failure &) {
   }
   if (!done) {
-    if (as_given)
-      if (std::unique_ptr<Operation> op = of_copy(fillet_by_tools(copier.Shape(), copied_edges(), radius))) return op;
+    if (std::unique_ptr<Operation> op = by_tools()) return op;
     throw std::runtime_error("fillet failed");
   }
   // Also where it rounds an edge with more than one face (crossing pipes' joints in three each, batch 128 c007),
@@ -793,19 +859,19 @@ std::unique_ptr<Operation> fillet_op(const Shape &solid, const ShapeList &edges,
   for (const TopoDS_Shape &e : edges.shapes)
     for (const TopoDS_Shape &g : maker.Generated(e))
       if (g.ShapeType() == TopAbs_FACE) ++made;
-  // More faces than the solid had and one per edge: OCCT has patched corners where roundings meet; built from a
-  // tool per edge, they meet along where they cross instead.
-  if (as_given) {
+  // More faces than the solid had and one per edge rounded: OCCT has patched corners where roundings meet; built
+  // from a tool per edge, they meet along where they cross instead.
+  {
     int before = 0, after = 0;
     for (TopExp_Explorer f(solid.shape, TopAbs_FACE); f.More(); f.Next()) ++before;
     for (TopExp_Explorer f(maker.Shape(), TopAbs_FACE); f.More(); f.Next()) ++after;
-    if (after > before + (int)edges.shapes.size())
-      if (std::unique_ptr<Operation> op = of_copy(fillet_by_tools(copier.Shape(), copied_edges(), radius))) return op;
+    if (after > before + (int)rounded.size())
+      if (std::unique_ptr<Operation> op = by_tools()) return op;
   }
   if (largest_tolerance(maker.Shape()) > 1e-5 || made > (int)edges.shapes.size()) {
-    const TopTools_ListOfShape copied = copied_edges();
-    std::unique_ptr<Operation> op = fillet_by_opening(copier.Shape(), copied, radius);
-    if (!op) op = fillet_by_sections(copier.Shape(), copied, radius);
+    const TopTools_ListOfShape given = copied(edges.shapes);
+    std::unique_ptr<Operation> op = fillet_by_opening(copier.Shape(), given, radius);
+    if (!op) op = fillet_by_sections(copier.Shape(), given, radius);
     if (op) return of_copy(std::move(op));
   }
   return finish(one(solid.shape), maker, "fillet");
@@ -1278,7 +1344,7 @@ std::unique_ptr<Operation> chamfer_by_ball_op(const Shape &solid, const ShapeLis
 static std::unique_ptr<Operation> chamfer_by_ball_impl(const Shape &solid, const ShapeList &edges, double width) {
   std::unique_ptr<Operation> fillet;
   try {
-    fillet = fillet_op(solid, edges, width);
+    fillet = fillet_op(solid, edges, width, true);
   } catch (...) {
     return nullptr;
   }
@@ -1406,8 +1472,10 @@ static std::unique_ptr<Operation> chamfer_by_ball_impl(const Shape &solid, const
   return op;
 }
 
+// Chamfers edges of a solid. OCCT carries a chamfer on along the edges tangent to those given: unless `carry_on`,
+// each edge given of an equal chamfer is cut by a tool of its own.
 std::unique_ptr<Operation> chamfer_op(const Shape &solid, const ShapeList &edges, const ShapeList &faces,
-                                      int32_t kind, double d1, double d2) {
+                                      int32_t kind, double d1, double d2, bool carry_on) {
   BRepFilletAPI_MakeChamfer maker(solid.shape);
   for (size_t i = 0; i < edges.shapes.size(); ++i) {
     const TopoDS_Edge &edge = TopoDS::Edge(edges.shapes[i]);
@@ -1417,6 +1485,11 @@ std::unique_ptr<Operation> chamfer_op(const Shape &solid, const ShapeList &edges
       case 2: maker.AddDA(d1, d2, edge, TopoDS::Face(faces.shapes.at(i))); break;
       default: throw std::invalid_argument("bad chamfer kind");
     }
+  }
+  if (!carry_on && kind == 0 && carried_on(maker, edges.shapes)) {
+    TopTools_ListOfShape given;
+    for (const TopoDS_Shape &e : edges.shapes) given.Append(e);
+    if (std::unique_ptr<Operation> op = blend_by_tools(solid.shape, given, 1, d1)) return op;
   }
   maker.Build();
   return finish(one(solid.shape), maker, "chamfer");

@@ -84,7 +84,7 @@ pub fn fillet(model: &mut Model, id: FeatureId, definition: &Value) -> R<Value> 
         let info = crate::model::Info::new(id.clone());
         for (b, edges) in groups {
             let body = model.bodies[b].shape.clone();
-            let op = occt::fillet(&body, &edges, radius).map_err(|_| regen_error("FILLET_FAILED"))?;
+            let op = occt::fillet(&body, &edges, radius, true).map_err(|_| regen_error("FILLET_FAILED"))?;
             for edge in &edges {
                 for face in op.generated(edge) {
                     model.add_body(
@@ -105,6 +105,7 @@ pub fn fillet(model: &mut Model, id: FeatureId, definition: &Value) -> R<Value> 
         return partial_fillet(model, id, definition);
     }
     let radius = values::length(field(definition, "radius"), "opFillet radius")?;
+    let carry_on = values::opt_bool(definition, "tangentPropagation")?.unwrap_or(false);
     let groups = blend_edges(model, definition)?;
     if groups.is_empty() {
         return Err(regen_error("FILLET_SELECT_EDGES"));
@@ -119,7 +120,7 @@ pub fn fillet(model: &mut Model, id: FeatureId, definition: &Value) -> R<Value> 
             results.push((b, op));
             continue;
         }
-        let Ok(op) = occt::fillet(&body, &edges, radius) else {
+        let Ok(op) = occt::fillet(&body, &edges, radius, carry_on) else {
             return section_fillet(model, id, definition, Section::Circular).map_err(|_| regen_error("FILLET_FAILED"));
         };
         for edge in &edges {
@@ -899,6 +900,7 @@ pub fn chamfer(model: &mut Model, id: FeatureId, definition: &Value) -> R<Value>
         }
         Some(other) => return Err(error(format!("@opChamfer: {other} isn't supported yet"))),
     };
+    let carry_on = values::opt_bool(definition, "tangentPropagation")?.unwrap_or(false);
     let groups = blend_edges(model, definition)?;
     if groups.is_empty() {
         return Err(regen_error("CHAMFER_SELECT_EDGES"));
@@ -976,7 +978,7 @@ pub fn chamfer(model: &mut Model, id: FeatureId, definition: &Value) -> R<Value>
                 continue;
             }
         }
-        let op = occt::chamfer(&body, &edges, &faces, kind).map_err(|_| regen_error("CHAMFER_FAILED"))?;
+        let op = occt::chamfer(&body, &edges, &faces, kind, carry_on).map_err(|_| regen_error("CHAMFER_FAILED"))?;
         results.push((b, op));
     }
     replace_bodies(model, &id, results);
@@ -1124,7 +1126,7 @@ fn refillet_rails(model: &mut Model, id: &FeatureId, rails: Vec<(Tid, Tid, f64)>
     let mut results: Vec<(usize, occt::Operation)> = Vec::new();
     for (b, edges, radius) in by_body {
         let op =
-            occt::fillet(&model.bodies[b].shape, &edges, radius).map_err(|_| regen_error("MODIFY_FILLET_FAILED"))?;
+            occt::fillet(&model.bodies[b].shape, &edges, radius, true).map_err(|_| regen_error("MODIFY_FILLET_FAILED"))?;
         results.push((b, op));
     }
     replace_bodies(model, id, results);
@@ -2742,7 +2744,7 @@ fn partial_fillet(model: &mut Model, id: FeatureId, definition: &Value) -> R<Val
     let mut results = Vec::new();
     for (b, edges) in groups {
         let body = model.bodies[b].shape.clone();
-        let full = occt::fillet(&body, &edges, radius).map_err(|_| regen_error("FILLET_FAILED"))?;
+        let full = occt::fillet(&body, &edges, radius, true).map_err(|_| regen_error("FILLET_FAILED"))?;
         let removed =
             occt::boolean(occt::BooleanKind::Subtraction, std::slice::from_ref(&body), &[full.shape()], false)
                 .map_err(|_| regen_error("FILLET_FAILED"))?
