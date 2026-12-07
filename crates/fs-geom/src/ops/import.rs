@@ -131,7 +131,9 @@ fn stl_corners(bytes: &[u8]) -> Option<Vec<[f32; 3]>> {
         let mut corners = Vec::with_capacity(3 * count);
         for triangle in bytes[84..].chunks_exact(50) {
             for corner in triangle[12..48].chunks_exact(12) {
-                let number = |at: usize| f32::from_le_bytes([corner[at], corner[at + 1], corner[at + 2], corner[at + 3]]);
+                let number = |at: usize| {
+                    f32::from_le_bytes([corner[at], corner[at + 1], corner[at + 2], corner[at + 3]])
+                };
                 corners.push([number(0), number(4), number(8)]);
             }
         }
