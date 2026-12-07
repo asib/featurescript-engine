@@ -481,7 +481,7 @@ fn refresh_composites(model: &mut Model) {
 
 fn transform_bodies(model: &mut Model, id: FeatureId, definition: &Value) -> R<Value> {
     let transform = transform(field(definition, "transform"))?;
-    let bodies = owner_bodies(model, field(definition, "bodies"))?;
+    let bodies = composites_as_members(model, owner_bodies(model, field(definition, "bodies"))?);
     // Sheet metal parts move only with their model, which opTransform can't do (batch 012); the features move
     // their definition sheets themselves.
     if bodies.iter().any(|&b| !model.bodies[b].is_sheet_metal_definition() && sheet_metal::in_active_model(model, b)) {
@@ -510,6 +510,32 @@ fn transform_bodies(model: &mut Model, id: FeatureId, definition: &Value) -> R<V
         carry_frames(model, b, &body, &moved, &transform);
     }
     Ok(Value::UNDEFINED)
+}
+
+/// The bodies, with each composite part among them given as the bodies it holds, however deep. Moving a composite
+/// part moves those: the PAPR enclosure's V72 (asib/papr-enclosure-featurescript, generated/v72_enclosure.fs, UL05)
+/// shifts a board of 117 imported parts by transforming their closed composite, and Onshape's parts list has each
+/// of them shifted. The composite's own shape follows from theirs. One with no bodies left is moved as it is.
+fn composites_as_members(model: &Model, bodies: Vec<usize>) -> Vec<usize> {
+    let mut found = Vec::new();
+    let mut pending = bodies;
+    let mut seen = std::collections::HashSet::new();
+    while let Some(b) = pending.pop() {
+        if !seen.insert(b) {
+            continue;
+        }
+        let members: Vec<usize> = match &model.bodies[b].composite {
+            Some((members, _)) => model.composite_members(members).into_iter().filter(|&m| m != b).collect(),
+            None => Vec::new(),
+        };
+        if members.is_empty() {
+            found.push(b);
+        } else {
+            pending.extend(members);
+        }
+    }
+    found.sort_unstable();
+    found
 }
 
 /// After `t` moved (or copied) `source` to the body `target`, whose shape is `moved`: its faces' surfaces keep
