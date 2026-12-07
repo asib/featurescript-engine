@@ -455,6 +455,7 @@ fn run_op(args: &[Value], name: &str, f: impl FnOnce(&mut Model, FeatureId, &Val
                 f(model, id, &definition)
             };
             refresh_composites(model);
+            in_order_made(model);
             if let Some(op_id) = &traced_id {
                 let kinds: Vec<String> = model.bodies.iter().map(|b| format!("{:?}", b.body_type)).collect();
                 eprintln!("OP {name} {op_id} -> {} {}", if result.is_ok() { "ok" } else { "failed" }, kinds.join(","));
@@ -496,6 +497,18 @@ fn names_mesh(model: &Model, definition: &Value) -> bool {
         value.as_array().is_some_and(|items| items.iter().any(|v| finds_mesh(model, v)))
     }
     model.bodies.iter().any(|b| b.shape.is_mesh()) && finds_mesh(model, definition)
+}
+
+/// Puts the bodies back in the order they were first made. An operation takes out each body it changes and adds
+/// what the body became at the end of the list, which is the order queries find bodies in; Onshape's bodies keep
+/// their places. The PAPR enclosure's V72 (asib/papr-enclosure-featurescript, generated/v72_enclosure.fs) extrudes
+/// eight inserts at once, later moves four of them and then the other four, and names all eight by their order in
+/// `qCreatedBy` of the extrude: Onshape has them as extruded, where the last moved came last here. A body's
+/// transient id says when it was made, and what replaces a body keeps its id.
+fn in_order_made(model: &mut Model) {
+    if !model.bodies.is_sorted_by_key(|b| b.tid) {
+        model.bodies.sort_by_key(|b| b.tid);
+    }
 }
 
 /// A composite part's shape is its bodies' shapes as they are now (an aligned section cuts them, batch 090 c010).
