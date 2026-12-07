@@ -501,7 +501,10 @@ pub fn register(m: &mut GeomBuiltins) {
                         let at = at.ok_or_else(|| regen_error("CANNOT_RESOLVE_ENTITIES"))?;
                         return Ok(tags.line(at, plane.normal));
                     }
-                    if let (EntityType::Body, Some(frame)) = (r.kind, body.frame) {
+                    // A mate connector is picked as its body or as its vertex (the Transform feature's rotation
+                    // axis is given the vertex: the PAPR enclosure's V72, UL08).
+                    let connector = body.body_type == crate::model::BodyType::MateConnector;
+                    if let (true, Some(frame)) = (r.kind == EntityType::Body || connector, body.frame) {
                         return Ok(tags.line(frame.origin, frame.normal));
                     }
                 }
