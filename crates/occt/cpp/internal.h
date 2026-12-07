@@ -3,10 +3,14 @@
 #pragma once
 
 #include <BRepBuilderAPI_MakeShape.hxx>
+#include <BRep_Tool.hxx>
 #include <Message.hxx>
 #include <Message_Messenger.hxx>
 #include <Message_PrinterOStream.hxx>
+#include <TopExp_Explorer.hxx>
 #include <TopTools_ListOfShape.hxx>
+#include <TopoDS.hxx>
+#include <TopoDS_Face.hxx>
 #include <gp_Ax2.hxx>
 #include <gp_Ax3.hxx>
 #include <gp_Dir.hxx>
@@ -26,6 +30,13 @@ inline void quiet() {
     return true;
   }();
   (void)done;
+}
+
+// Whether a shape is a mesh: its faces hold triangles and no surface (an imported STL). OCCT measures and moves
+// one, and crashes cutting one.
+inline bool is_mesh(const TopoDS_Shape &shape) {
+  TopExp_Explorer face(shape, TopAbs_FACE);
+  return face.More() && BRep_Tool::Surface(TopoDS::Face(face.Current())).IsNull();
 }
 
 inline gp_Pnt pnt(const Vec3 &v) { return gp_Pnt(v.x, v.y, v.z); }

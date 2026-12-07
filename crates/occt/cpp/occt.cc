@@ -38,6 +38,7 @@
 #include <BRep_Builder.hxx>
 #include <BRep_Tool.hxx>
 #include <BRepMesh_IncrementalMesh.hxx>
+#include <Poly_Triangle.hxx>
 #include <Poly_Triangulation.hxx>
 #include <Geom_Curve.hxx>
 #include <Bnd_Box.hxx>
@@ -77,6 +78,9 @@
 #include <GCPnts_AbscissaPoint.hxx>
 #include <gp_Elips.hxx>
 #include <TopoDS_Iterator.hxx>
+#include <Standard_Failure.hxx>
+#include <TopoDS_Solid.hxx>
+#include <TopoDS_Shell.hxx>
 #include <BRep_CurveRepresentation.hxx>
 #include <BRep_GCurve.hxx>
 #include <BRep_ListIteratorOfListOfCurveRepresentation.hxx>
@@ -986,6 +990,16 @@ bool has_spindle_torus(const TopoDS_Shape &shape) {
 }  // namespace
 
 Box3 bounding_box(const Shape &s, bool precise) {
+  // A mesh's box is its triangles'.
+  if (is_mesh(s.shape)) {
+    Bnd_Box box;
+    BRepBndLib::Add(s.shape, box, Standard_True);
+    if (box.IsVoid()) return Box3{Vec3{0, 0, 0}, Vec3{0, 0, 0}, true};
+    box.SetGap(0.0);
+    double lo[3], hi[3];
+    box.Get(lo[0], lo[1], lo[2], hi[0], hi[1], hi[2]);
+    return Box3{Vec3{lo[0], lo[1], lo[2]}, Vec3{hi[0], hi[1], hi[2]}, false};
+  }
   // OCCT's boxes of B-spline faces can miss part of the face (a scaled sphere moved away from the origin loses a
   // sliver), even loose ones, so each side of a shape with such faces is measured exactly below: the distance from
   // a plane just outside the box to the shape. Its box here only has to say roughly where it is, so it's the quick
@@ -1194,6 +1208,11 @@ constexpr double GPROP_EPS = 1e-12;
 
 // The volume properties of a shape's closed shells, integrated until the error estimated is within `eps` of them.
 static void volume_properties(const TopoDS_Shape &input, GProp_GProps &props, double eps = GPROP_EPS) {
+  // A mesh's volume is its triangles', which OCCT sums for faces with no surface.
+  if (is_mesh(input)) {
+    BRepGProp::VolumeProperties(input, props);
+    return;
+  }
   const TopoDS_Shape shape = with_accurate_pcurves(input);
   if (has_free_form_faces(shape))
     BRepGProp::VolumeProperties(faces_for_integration(shape, true), props, eps);
@@ -1215,6 +1234,10 @@ double shape_volume_within(const Shape &s, double eps) {
 
 double shape_area(const Shape &s) {
   GProp_GProps props;
+  if (is_mesh(s.shape)) {
+    BRepGProp::SurfaceProperties(s.shape, props);
+    return props.Mass();
+  }
   const TopoDS_Shape shape = with_accurate_pcurves(s.shape);
   if (has_free_form_faces(shape))
     BRepGProp::SurfaceProperties(faces_for_integration(shape, false), props, GPROP_EPS, Standard_True);
@@ -1557,6 +1580,36 @@ void write_step(const ShapeList &shapes, const rust::Vec<rust::String> &names, r
   if (writer.Write(std::string(path).c_str()) != IFSelect_RetDone) throw std::runtime_error("STEP write failed");
   XCAFApp_Application::GetApplication()->Close(document);
 }
+
+// A body of triangles and no surfaces, as an uploaded mesh (an STL) comes in: one face holding them all, in a
+// closed shell in a solid if `closed`, else in a shell. `nodes` are x, y, z in metres; `triangles` three node
+// indices each, from 0, anticlockwise seen from outside.
+std::unique_ptr<Shape> mesh_body(rust::Slice<const double> nodes, rust::Slice<const uint32_t> triangles, bool closed) {
+  const int node_count = static_cast<int>(nodes.size() / 3), triangle_count = static_cast<int>(triangles.size() / 3);
+  if (node_count < 3 || triangle_count < 1) throw std::invalid_argument("a mesh needs a triangle");
+  Handle(Poly_Triangulation) mesh = new Poly_Triangulation(node_count, triangle_count, Standard_False);
+  for (int i = 0; i < node_count; ++i) mesh->SetNode(i + 1, gp_Pnt(nodes[3 * i], nodes[3 * i + 1], nodes[3 * i + 2]));
+  for (int i = 0; i < triangle_count; ++i) {
+    const uint32_t a = triangles[3 * i], b = triangles[3 * i + 1], c = triangles[3 * i + 2];
+    if (a >= nodes.size() / 3 || b >= nodes.size() / 3 || c >= nodes.size() / 3)
+      throw std::invalid_argument("a mesh triangle names a node that isn't there");
+    mesh->SetTriangle(i + 1, Poly_Triangle(static_cast<int>(a) + 1, static_cast<int>(b) + 1, static_cast<int>(c) + 1));
+  }
+  BRep_Builder builder;
+  TopoDS_Face face;
+  builder.MakeFace(face, mesh);
+  TopoDS_Shell shell;
+  builder.MakeShell(shell);
+  builder.Add(shell, face);
+  if (!closed) return wrap(shell);
+  shell.Closed(Standard_True);
+  TopoDS_Solid solid;
+  builder.MakeSolid(solid);
+  builder.Add(solid, shell);
+  return wrap(solid);
+}
+
+bool shape_is_mesh(const Shape &s) { return is_mesh(s.shape); }
 
 namespace {
 
