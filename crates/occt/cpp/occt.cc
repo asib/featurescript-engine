@@ -1008,6 +1008,7 @@ Box3 bounding_box(const Shape &s, bool precise) {
     double margin = size;
     // A side that can't be measured is the optimal box's.
     Bnd_Box fallback;
+    bool fallback_tried = false;
     for (int axis = 0; axis < 3; ++axis) {
       for (int side = 0; side < 2; ++side) {
         gp_Dir normal(axis == 0, axis == 1, axis == 2);
@@ -1016,18 +1017,33 @@ Box3 bounding_box(const Shape &s, bool precise) {
         origin.SetCoord(axis + 1, at);
         double reach = 4 * size;
         TopoDS_Face plane = BRepBuilderAPI_MakeFace(gp_Pln(origin, normal), -reach, reach, -reach, reach).Face();
-        BRepExtrema_DistShapeShape extrema(plane, s.shape);
-        if (!extrema.IsDone() || extrema.NbSolution() == 0) {
-          if (fallback.IsVoid()) optimal(fallback);
-          if (fallback.IsVoid()) continue;
+        // The plane is `margin` clear of the quick box, so a distance far short of that is no measurement: OCCT
+        // finds one of zero, or throws, at a face it couldn't read (an imported switch's domed rivets, whose
+        // healing fails). Such a side is the optimal box's, or failing that too, the quick box's.
+        double distance = -1;
+        try {
+          BRepExtrema_DistShapeShape extrema(plane, s.shape);
+          if (extrema.IsDone() && extrema.NbSolution() > 0) distance = extrema.Value();
+        } catch (const Standard_Failure &) {
+        }
+        if (distance < margin / 2) {
+          if (!fallback_tried) {
+            fallback_tried = true;
+            try {
+              optimal(fallback);
+            } catch (const Standard_Failure &) {
+              fallback.SetVoid();
+            }
+          }
+          if (fallback.IsVoid() || fallback.IsOpen()) continue;
           const gp_Pnt corner = side == 0 ? fallback.CornerMin() : fallback.CornerMax();
           (side == 0 ? lo : hi)[axis] = corner.Coord(axis + 1);
           continue;
         }
         if (side == 0)
-          lo[axis] = at + extrema.Value();
+          lo[axis] = at + distance;
         else
-          hi[axis] = at - extrema.Value();
+          hi[axis] = at - distance;
       }
     }
   }
