@@ -504,7 +504,7 @@ fn names_mesh(model: &Model, definition: &Value) -> bool {
 /// their places. The PAPR enclosure's V72 (asib/papr-enclosure-featurescript, generated/v72_enclosure.fs) extrudes
 /// eight inserts at once, later moves four of them and then the other four, and names all eight by their order in
 /// `qCreatedBy` of the extrude: Onshape has them as extruded, where the last moved came last here. A body's
-/// transient id says when it was made, and what replaces a body keeps its id.
+/// transient id says when it was made, and what replaces a body keeps its id; a piece split off one is new.
 fn in_order_made(model: &mut Model) {
     if !model.bodies.is_sorted_by_key(|b| b.tid) {
         model.bodies.sort_by_key(|b| b.tid);
@@ -1051,10 +1051,10 @@ fn boolean_bodies_with(
         let mut origins = Origins::of_operation(&op, &history_bodies);
         origins.add_derived(&op, &kept_tool_entities);
         let origins = Rc::new(origins);
-        let mut claimed = Vec::new();
         // Solids, or for sheets, shells of the faces connected through shared edges.
         let result = op.shape();
         let mut pieces = result.sub_shapes(ShapeKind::Solid);
+        let solids = !pieces.is_empty();
         if pieces.is_empty() {
             pieces = occt::connected_shells(&result).map_err(occt_error)?;
             {
@@ -1092,19 +1092,38 @@ fn boolean_bodies_with(
                 }
             }
         }
-        for solid in pieces {
-            // The result takes the identity of the first input with a face in it.
-            let faces = solid.sub_shapes(ShapeKind::Face);
-            let owner = input_bodies.iter().position(|body| {
-                body.faces.iter().any(|f| {
-                    faces.iter().any(|g| g.is_same(&f.shape))
-                        || op.modified(&f.shape).iter().any(|m| faces.iter().any(|g| g.is_same(m)))
-                })
-            });
-            let owner = owner.unwrap_or(0);
+        // Each piece is of the first input with a face in it.
+        let owners: Vec<usize> = pieces
+            .iter()
+            .map(|piece| {
+                let faces = piece.sub_shapes(ShapeKind::Face);
+                let owner = input_bodies.iter().position(|body| {
+                    body.faces.iter().any(|f| {
+                        faces.iter().any(|g| g.is_same(&f.shape))
+                            || op.modified(&f.shape).iter().any(|m| faces.iter().any(|g| g.is_same(m)))
+                    })
+                });
+                owner.unwrap_or(0)
+            })
+            .collect();
+        // An input that comes apart lives on as its largest piece, and the rest are new bodies: the V72 enclosure
+        // cuts its blower mounting plate in two and names the halves by their order, Onshape's first the larger
+        // (the one case known; pieces as large as each other are taken as OCCT gives them).
+        let size = |piece: &Shape| if solids { piece.volume() } else { piece.area() }.unwrap_or(0.0);
+        let mut keeps: Vec<Option<(usize, f64)>> = vec![None; input_bodies.len()];
+        for (n, (piece, &owner)) in pieces.iter().zip(&owners).enumerate() {
+            if owners.iter().filter(|&&o| o == owner).count() < 2 {
+                keeps[owner] = Some((n, 0.0));
+                continue;
+            }
+            let size = size(piece);
+            if keeps[owner].is_none_or(|(_, largest)| size > largest * (1.0 + 1e-9)) {
+                keeps[owner] = Some((n, size));
+            }
+        }
+        for (n, (solid, owner)) in pieces.into_iter().zip(owners).enumerate() {
             let body = &input_bodies[owner];
-            let tid = (!claimed.contains(&owner)).then_some(body.tid);
-            claimed.push(owner);
+            let tid = keeps[owner].is_some_and(|(keeper, _)| keeper == n).then_some(body.tid);
             results.push((solid, body.clone(), tid, origins.clone()));
         }
     }

@@ -1,10 +1,12 @@
-//! Bodies stay in the order they were made, whatever is done to them since.
+//! Bodies stay in the order they were made, whatever is done to them since, and a body cut apart lives on as its
+//! largest piece.
 //!
 //! The V72 enclosure (asib/papr-enclosure-featurescript, generated/v72_enclosure.fs) names its parts by their order
 //! in `qCreatedBy` of the feature that made them. One extrude makes eight inserts; later features move four of them,
 //! then the other four. Onshape has the eight in the order extruded. Here an operation took out each body it changed
-//! and added what the body became at the end of the list, so the last moved came last and thirty inserts and screws
-//! carried each other's names.
+//! and added what the body became at the end of the list, so the last moved came last and sixteen inserts and screws
+//! carried each other's names. And a slot cuts the blower mounting plate in two: Onshape's first half is the larger,
+//! where the first here was whichever OCCT gave first.
 
 use fs_interp::run_with_large_stack;
 
@@ -41,6 +43,16 @@ export function probe() returns array
     fCuboid(context, makeId("pocket"), { "corner1" : vector(2, 32, 5) * millimeter, "corner2" : vector(7, 37, 10) * millimeter });
     opBoolean(context, makeId("cut"), { "tools" : qCreatedBy(makeId("pocket"), EntityType.BODY), "targets" : qCreatedBy(makeId("a"), EntityType.BODY),
                 "operationType" : BooleanOperationType.SUBTRACTION });
+    found = append(found, volumes(context, all));
+    // The second cut in two by a slot 2 wide, 5 from its start: pieces of 500 and 1300.
+    fCuboid(context, makeId("slot"), { "corner1" : vector(25, -1, -1) * millimeter, "corner2" : vector(27, 11, 11) * millimeter });
+    opBoolean(context, makeId("split"), { "tools" : qCreatedBy(makeId("slot"), EntityType.BODY), "targets" : qCreatedBy(makeId("b"), EntityType.BODY),
+                "operationType" : BooleanOperationType.SUBTRACTION });
+    found = append(found, volumes(context, all));
+    // And the third by a slot 26 from its start: pieces of 2600 and 200.
+    fCuboid(context, makeId("slot2"), { "corner1" : vector(76, -1, -1) * millimeter, "corner2" : vector(78, 11, 11) * millimeter });
+    opBoolean(context, makeId("split2"), { "tools" : qCreatedBy(makeId("slot2"), EntityType.BODY), "targets" : qCreatedBy(makeId("c"), EntityType.BODY),
+                "operationType" : BooleanOperationType.SUBTRACTION });
     return append(found, volumes(context, all));
 }
 "#;
@@ -55,9 +67,11 @@ fn bodies_keep_the_order_they_were_made() {
             .map(|v| v.as_str().unwrap_or_default().to_string())
             .map_err(|e| format!("{e:?}"))
     });
-    // As made; and the first still first once moved, and once filleted and cut.
+    // As made; the first still first once moved, and once filleted and cut; the second where it was as its larger
+    // piece, the smaller a new body after the third; and likewise the third's, whichever end the larger is at.
     assert_eq!(
         found.unwrap(),
-        "[ [ 1000 , 2000 , 3000 ] , [ 1000 , 2000 , 3000 ] , [ 850.59 , 2000 , 3000 ] ]"
+        "[ [ 1000 , 2000 , 3000 ] , [ 1000 , 2000 , 3000 ] , [ 850.59 , 2000 , 3000 ] , \
+         [ 850.59 , 1300 , 3000 , 500 ] , [ 850.59 , 1300 , 2600 , 500 , 200 ] ]"
     );
 }
