@@ -454,7 +454,7 @@ mod ffi {
 
         fn write_step(shapes: &ShapeList, names: &Vec<String>, path: &str) -> Result<()>;
         fn mesh_triangles(s: &Shape, deflection: f64) -> Result<Vec<f64>>;
-        fn read_step(path: &str, names: &mut Vec<String>) -> Result<UniquePtr<ShapeList>>;
+        fn read_step(path: &str, flatten: bool, names: &mut Vec<String>) -> Result<UniquePtr<ShapeList>>;
         fn mesh_body(nodes: &[f64], triangles: &[u32], closed: bool) -> Result<UniquePtr<Shape>>;
         fn shape_is_mesh(s: &Shape) -> bool;
     }
@@ -1666,10 +1666,11 @@ pub fn write_step(shapes: &[Shape], names: &[String], path: &str) -> Result<()> 
     Ok(ffi::write_step(&to_list(shapes), &names.to_vec(), path)?)
 }
 
-/// Reads every manifold solid of a STEP file, in metres, with the name written on it.
-pub fn read_step(path: &str) -> Result<Vec<(String, Shape)>> {
+/// Reads every manifold solid of a STEP file, in metres, with the name written on it. With `flatten`, an assembly's
+/// solid is read once for every place the assembly puts it; without, once, as its own product has it.
+pub fn read_step(path: &str, flatten: bool) -> Result<Vec<(String, Shape)>> {
     let mut names = Vec::new();
-    let list = ffi::read_step(path, &mut names)?;
+    let list = ffi::read_step(path, flatten, &mut names)?;
     let shapes = from_list(&list);
     Ok(names.into_iter().zip(shapes).collect())
 }

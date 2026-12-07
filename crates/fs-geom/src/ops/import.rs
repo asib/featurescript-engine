@@ -37,7 +37,11 @@ pub fn import_foreign(model: &mut Model, id: FeatureId, definition: &Value) -> R
     if file.extension().is_some_and(|e| e.eq_ignore_ascii_case("stl")) {
         return import_mesh(model, id, &file, scale, y_up);
     }
-    let parts = occt::read_step(&file.to_string_lossy()).map_err(occt_error)?;
+    // An assembly's parts are put where the assembly has them when the import flattens it, as an upload "to Part
+    // Studios only" does. Unflattened, Onshape gives each part a Part Studio of its own, in the part's own
+    // coordinates; here they all come in that way, each once.
+    let flatten = values::opt_bool(definition, "flatten")?.unwrap_or(false);
+    let parts = occt::read_step(&file.to_string_lossy(), flatten).map_err(occt_error)?;
     if parts.is_empty() {
         return Err(regen_error("PARASOLID_IMPORT_FAILED"));
     }

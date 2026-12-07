@@ -1681,10 +1681,11 @@ void placed_solids(const TopoDS_Shape &shape, std::vector<TopoDS_Shape> &out) {
 
 }  // namespace
 
-// Reads every MANIFOLD_SOLID_BREP of a STEP file, in metres, with the name written on it, in the file's order. In an
-// assembly each is read once for every place the assembly puts it, as Onshape's import brings in an assembly's parts
-// (a KiCad board's resistor, one solid used five times, is five parts, each in its place).
-std::unique_ptr<ShapeList> read_step(rust::Str path, rust::Vec<rust::String> &names) {
+// Reads every MANIFOLD_SOLID_BREP of a STEP file, in metres, with the name written on it, in the file's order.
+// Flattened, an assembly's solid is read once for every place the assembly puts it, as Onshape's import of an
+// assembly into one Part Studio brings in its parts (a KiCad board's resistor, one solid used five times, is five
+// parts, each in its place). Otherwise each solid is read once, as its own product has it.
+std::unique_ptr<ShapeList> read_step(rust::Str path, bool flatten, rust::Vec<rust::String> &names) {
   ONE_STEP_AT_A_TIME;
   quiet();
   STEPControl_Reader reader;
@@ -1693,7 +1694,8 @@ std::unique_ptr<ShapeList> read_step(rust::Str path, rust::Vec<rust::String> &na
   reader.SetSystemLengthUnit(1000.0);
   reader.TransferRoots();
   std::vector<TopoDS_Shape> placed;
-  for (int i = 1; i <= reader.NbShapes(); ++i) placed_solids(reader.Shape(i), placed);
+  if (flatten)
+    for (int i = 1; i <= reader.NbShapes(); ++i) placed_solids(reader.Shape(i), placed);
   Handle(Transfer_TransientProcess) process = reader.WS()->TransferReader()->TransientProcess();
   Handle(Interface_InterfaceModel) model = reader.Model();
   auto out = std::make_unique<ShapeList>();

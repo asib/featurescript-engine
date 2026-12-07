@@ -270,7 +270,7 @@ std::unique_ptr<Shape> extended_shape(const Shape &s, double reach);
 
 void write_step(const ShapeList &shapes, const rust::Vec<rust::String> &names, rust::Str path);
 rust::Vec<double> mesh_triangles(const Shape &s, double deflection);
-std::unique_ptr<ShapeList> read_step(rust::Str path, rust::Vec<rust::String> &names);
+std::unique_ptr<ShapeList> read_step(rust::Str path, bool flatten, rust::Vec<rust::String> &names);
 std::unique_ptr<Shape> mesh_body(rust::Slice<const double> nodes, rust::Slice<const uint32_t> triangles, bool closed);
 bool shape_is_mesh(const Shape &s);
 

@@ -211,7 +211,7 @@ pub fn read_fixture(batch: &Path) -> Result<Vec<Part>, String> {
     if !path.exists() {
         return Ok(Vec::new());
     }
-    let parts = occt::read_step(&path.to_string_lossy()).map_err(|e| format!("{}: {e}", path.display()))?;
+    let parts = occt::read_step(&path.to_string_lossy(), false).map_err(|e| format!("{}: {e}", path.display()))?;
     // Solids without a name, such as those of a closed composite part, aren't any case's.
     Ok(parts.into_iter().filter(|(name, _)| !name.is_empty()).map(|(name, shape)| Part { name, shape }).collect())
 }
@@ -623,7 +623,7 @@ fn write_and_reread(parts: &[Part], path: &Path) -> Result<Vec<String>, String> 
     let names: Vec<String> = parts.iter().map(|p| p.name.clone()).collect();
     let file = path.to_string_lossy();
     occt::write_step(&shapes, &names, &file).map_err(|e| e.to_string())?;
-    let reread = occt::read_step(&file).map_err(|e| e.to_string())?;
+    let reread = occt::read_step(&file, false).map_err(|e| e.to_string())?;
     let mut problems = Vec::new();
     if reread.len() != parts.len() {
         problems.push(format!("wrote {} parts, read back {}", parts.len(), reread.len()));

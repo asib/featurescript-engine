@@ -6,7 +6,7 @@
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let (file, name) = (&args[1], &args[2]);
-    for (part, shape) in occt::read_step(file).expect("readable STEP") {
+    for (part, shape) in occt::read_step(file, false).expect("readable STEP") {
         if &part != name {
             if name == "?" {
                 println!("{part}");
