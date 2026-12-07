@@ -1504,27 +1504,72 @@ static std::unique_ptr<Operation> chamfer_by_ball_impl(const Shape &solid, const
   return op;
 }
 
-// Chamfers edges of a solid. OCCT carries a chamfer on along the edges tangent to those given: unless `carry_on`,
-// each edge given of an equal chamfer is cut by a tool of its own.
-std::unique_ptr<Operation> chamfer_op(const Shape &solid, const ShapeList &edges, const ShapeList &faces,
-                                      int32_t kind, double d1, double d2, bool carry_on) {
-  BRepFilletAPI_MakeChamfer maker(solid.shape);
-  for (size_t i = 0; i < edges.shapes.size(); ++i) {
-    const TopoDS_Edge &edge = TopoDS::Edge(edges.shapes[i]);
+namespace {
+
+// Gives a chamfer's maker its edges: `kind` 0 with `d1` along both faces, 1 with `d1` along the edge's face in `faces`
+// and `d2` along the other, 2 with `d1` along that face and the angle `d2` from it.
+void add_chamfers(BRepFilletAPI_MakeChamfer &maker, const std::vector<TopoDS_Shape> &edges,
+                  const std::vector<TopoDS_Shape> &faces, int32_t kind, double d1, double d2) {
+  for (size_t i = 0; i < edges.size(); ++i) {
+    const TopoDS_Edge &edge = TopoDS::Edge(edges[i]);
     switch (kind) {
       case 0: maker.Add(d1, edge); break;
-      case 1: maker.Add(d1, d2, edge, TopoDS::Face(faces.shapes.at(i))); break;
-      case 2: maker.AddDA(d1, d2, edge, TopoDS::Face(faces.shapes.at(i))); break;
+      case 1: maker.Add(d1, d2, edge, TopoDS::Face(faces.at(i))); break;
+      case 2: maker.AddDA(d1, d2, edge, TopoDS::Face(faces.at(i))); break;
       default: throw std::invalid_argument("bad chamfer kind");
     }
   }
+}
+
+}  // namespace
+
+// Chamfers edges of a solid. OCCT carries a chamfer on along the edges tangent to those given: unless `carry_on`,
+// each edge given of an equal chamfer is cut by a tool of its own. A chamfer OCCT fails at is tried again a thousand
+// times the size, as a fillet is (`fillet_in_millimetres`): the 0.4 mm chamfers round the mouth and locking tracks
+// of the V72 enclosure's BT30 socket, along edges where its lofted bore crosses planes, come out only so.
+std::unique_ptr<Operation> chamfer_op(const Shape &solid, const ShapeList &edges, const ShapeList &faces,
+                                      int32_t kind, double d1, double d2, bool carry_on) {
+  // A copy first, for the second try: a chamfer gone wrong can leave the solid it was given damaged.
+  BRepBuilderAPI_Copy copier(solid.shape, Standard_True);
+  BRepFilletAPI_MakeChamfer maker(solid.shape);
+  add_chamfers(maker, edges.shapes, faces.shapes, kind, d1, d2);
   if (!carry_on && kind == 0 && carried_on(maker, edges.shapes)) {
     TopTools_ListOfShape given;
     for (const TopoDS_Shape &e : edges.shapes) given.Append(e);
     if (std::unique_ptr<Operation> op = blend_by_tools(solid.shape, given, 1, d1)) return op;
   }
-  maker.Build();
-  return finish(one(solid.shape), maker, "chamfer");
+  bool done = false;
+  try {
+    maker.Build();
+    done = maker.IsDone();
+  } catch (const Standard_Failure &) {
+  }
+  if (done) return finish(one(solid.shape), maker, "chamfer");
+  gp_Trsf up;
+  up.SetScale(gp_Pnt(0, 0, 0), 1000.0);
+  BRepBuilderAPI_Transform grow(copier.Shape(), up, Standard_True);
+  auto grown = [&](const std::vector<TopoDS_Shape> &originals) {
+    std::vector<TopoDS_Shape> images;
+    for (const TopoDS_Shape &s : originals) {
+      const TopTools_ListOfShape &copies = copier.Modified(s);
+      images.push_back(grow.ModifiedShape(copies.IsEmpty() ? s : copies.First()));
+    }
+    return images;
+  };
+  BRepFilletAPI_MakeChamfer big(grow.Shape());
+  // (A chamfer's angle is the same at any size.)
+  add_chamfers(big, grown(edges.shapes), grown(faces.shapes), kind, d1 * 1000.0, kind == 2 ? d2 : d2 * 1000.0);
+  big.Build();
+  if (!big.IsDone() || big.Shape().IsNull()) throw std::runtime_error("chamfer failed");
+  BRepBuilderAPI_Transform shrink(big.Shape(), up.Inverted(), Standard_True);
+  if (!BRepCheck_Analyzer(shrink.Shape()).IsValid()) throw std::runtime_error("chamfer failed");
+  auto op = std::make_unique<Operation>();
+  op->history = new BRepTools_History(one(solid.shape), copier);
+  op->history->Merge(new BRepTools_History(one(copier.Shape()), grow));
+  op->history->Merge(new BRepTools_History(one(grow.Shape()), big));
+  op->history->Merge(new BRepTools_History(one(big.Shape()), shrink));
+  op->result = shrink.Shape();
+  return op;
 }
 
 namespace {
