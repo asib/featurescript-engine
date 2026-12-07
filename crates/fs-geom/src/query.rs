@@ -768,6 +768,46 @@ fn resolve(model: &Model, query: &Value) -> R<Vec<EntityRef>> {
                 _ => made(&operation[..operation.len() - 1]),
             }
         }
+        // A copy a pattern made, as a compressed query names it: what instance `instanceName` of the pattern made.
+        // std's instantiator copies each derived part into the Part Studio with a pattern, then deletes the part
+        // it copied. The operation's id is the pattern's with the kernel operation's name added (`F….opPattern`). A
+        // part of the id that a feature made unstable (`unstableIdComponent`, `*` and a name) is written `*` alone
+        // and stands for any such part. Of several copies, those made from what `derivedFrom` names are kept, where
+        // that is still in the model: nothing records what a deleted body was.
+        "COPY" => {
+            let mut instance = operation_id(query, "copy query")?;
+            if instance.last().is_some_and(|last| &**last == "opPattern") {
+                instance.pop();
+            }
+            if let Some(name) = field(query, "instanceName").as_str() {
+                instance.push(name.into());
+            }
+            let made = |id: &[std::rc::Rc<str>]| {
+                let same = |want: &std::rc::Rc<str>, have: &std::rc::Rc<str>| {
+                    if &**want == "*" { have.starts_with('*') } else { want == have }
+                };
+                id.len() >= instance.len() && instance.iter().zip(id).all(|(want, have)| same(want, have))
+            };
+            let found: Vec<EntityRef> = visible(model, model.everything(entity_type(field(query, "entityType"))?))
+                .into_iter()
+                .filter(|r| made(&model.info(*r).created_by))
+                .collect();
+            let originals: BTreeSet<crate::model::Tid> = evaluate(model, field(query, "derivedFrom"))
+                .map(|originals| originals.into_iter().map(|o| model.tid(o)).collect())
+                .unwrap_or_default();
+            let copies_of_those: Vec<EntityRef> = found
+                .iter()
+                .copied()
+                .filter(|r| {
+                    let ancestry = match model.entity(*r) {
+                        Some(entity) => &entity.ancestry,
+                        None => &model.bodies[r.body].ancestry,
+                    };
+                    ancestry.all.iter().any(|t| originals.contains(t))
+                })
+                .collect();
+            if copies_of_those.is_empty() { found } else { copies_of_those }
+        }
         // The bodies in composite parts, and the composite parts containing bodies.
         "CONTAINED_IN_COMPOSITE" => {
             let mut out = Vec::new();
