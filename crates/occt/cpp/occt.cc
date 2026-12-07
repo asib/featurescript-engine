@@ -78,6 +78,10 @@
 #include <GCPnts_AbscissaPoint.hxx>
 #include <gp_Elips.hxx>
 #include <TopoDS_Iterator.hxx>
+#include <TopoDS_Wire.hxx>
+#include <ShapeFix_Solid.hxx>
+#include <BRepBuilderAPI_Sewing.hxx>
+#include <ShapeAnalysis_FreeBounds.hxx>
 #include <Standard_Failure.hxx>
 #include <TopoDS_Solid.hxx>
 #include <TopoDS_Shell.hxx>
@@ -1634,6 +1638,36 @@ TopoDS_Shape without_unbounded_faces(const TopoDS_Shape &solid) {
   return found ? reshape->Apply(solid) : solid;
 }
 
+// What the reader made of a MANIFOLD_SOLID_BREP, as a solid. When OCCT can't read some of its faces it hands back
+// the rest as a shell; the part is still the solid its file says it is. Each hole the lost faces leave is capped
+// flat where its rim lies in a plane, which closes the shell (a tact switch on one of the PAPR enclosure's boards
+// loses its four domed rivets, 0.8 mm³ of its 109.7). A shell that still isn't closed is the solid's as it is.
+TopoDS_Shape as_solid(const TopoDS_Shape &shape) {
+  if (TopExp_Explorer(shape, TopAbs_SOLID).More()) return shape;
+  if (!TopExp_Explorer(shape, TopAbs_SHELL).More()) return shape;
+  try {
+    ShapeAnalysis_FreeBounds bounds(shape, Standard_False, Standard_False);
+    BRepBuilderAPI_Sewing sewing(1e-7);
+    sewing.Add(shape);
+    for (TopExp_Explorer rim(bounds.GetClosedWires(), TopAbs_WIRE); rim.More(); rim.Next()) {
+      BRepBuilderAPI_MakeFace cap(TopoDS::Wire(rim.Current()), Standard_True);
+      if (cap.IsDone()) sewing.Add(cap.Face());
+    }
+    sewing.Perform();
+    const TopoDS_Shape sewn = sewing.SewedShape();
+    if (sewn.ShapeType() == TopAbs_SHELL && sewing.NbFreeEdges() == 0) {
+      const TopoDS_Solid capped = ShapeFix_Solid().SolidFromShell(TopoDS::Shell(sewn));
+      if (BRepCheck_Analyzer(capped).IsValid()) return capped;
+    }
+  } catch (const Standard_Failure &) {
+  }
+  BRep_Builder builder;
+  TopoDS_Solid solid;
+  builder.MakeSolid(solid);
+  for (TopExp_Explorer shell(shape, TopAbs_SHELL); shell.More(); shell.Next()) builder.Add(solid, shell.Current());
+  return solid;
+}
+
 // Every solid under a shape the reader transferred, where the file's assembly puts it: a component used twice is
 // found twice, each with its own placement.
 void placed_solids(const TopoDS_Shape &shape, std::vector<TopoDS_Shape> &out) {
@@ -1679,7 +1713,7 @@ std::unique_ptr<ShapeList> read_step(rust::Str path, rust::Vec<rust::String> &na
       TopoDS_Shape part = solid;
       if (!solid.Location().IsIdentity() || found.size() > 1)
         part = BRepBuilderAPI_Transform(solid.Located(TopLoc_Location()), solid.Location().Transformation(), Standard_True).Shape();
-      out->shapes.push_back(without_unbounded_faces(part));
+      out->shapes.push_back(as_solid(without_unbounded_faces(part)));
       names.push_back(name);
     }
   }
