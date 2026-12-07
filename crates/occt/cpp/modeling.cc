@@ -806,11 +806,42 @@ bool carried_on(const BRepFilletAPI_LocalOperation &maker, const std::vector<Top
 
 }  // namespace
 
+namespace {
+
+// OCCT's fillet of the solid made a thousand times the size, brought back. OCCT's tolerances are fixed in model
+// units and sized for millimetres, and the engine models in metres: a fillet that fails at that scale can come out
+// in millimetres (a fillet running along the curve where a torus meets a plane, down to where the two are tangent
+// and the fillet has no width). Null if OCCT fails at that scale too.
+std::unique_ptr<Operation> fillet_in_millimetres(const TopoDS_Shape &solid, const TopTools_ListOfShape &edges,
+                                                 double radius) {
+  try {
+    gp_Trsf up;
+    up.SetScale(gp_Pnt(0, 0, 0), 1000.0);
+    BRepBuilderAPI_Transform grow(solid, up, Standard_True);
+    BRepFilletAPI_MakeFillet maker(grow.Shape());
+    for (const TopoDS_Shape &e : edges) maker.Add(radius * 1000.0, TopoDS::Edge(grow.ModifiedShape(e)));
+    maker.Build();
+    if (!maker.IsDone() || maker.Shape().IsNull()) return nullptr;
+    BRepBuilderAPI_Transform shrink(maker.Shape(), up.Inverted(), Standard_True);
+    auto op = std::make_unique<Operation>();
+    op->history = new BRepTools_History(one(solid), grow);
+    op->history->Merge(new BRepTools_History(one(grow.Shape()), maker));
+    op->history->Merge(new BRepTools_History(one(maker.Shape()), shrink));
+    op->result = shrink.Shape();
+    if (!BRepCheck_Analyzer(op->result).IsValid()) return nullptr;
+    return op;
+  } catch (const Standard_Failure &) {
+    return nullptr;
+  }
+}
+
+}  // namespace
+
 // Rounds edges of a solid with a constant radius. Where OCCT's fillet comes out with edges far out of tolerance
 // (round a cross hole's mouth, two lopsided faces with edges 0.7 mm out, batch 125 c008), closed edges are rounded
 // as part of the solid's morphological opening instead. OCCT carries a fillet on along the edges tangent to those
-// given: unless `carry_on`, each edge given is rounded by a tool of its own, as is each edge of a fillet OCCT fails
-// at.
+// given: unless `carry_on`, each edge given is rounded by a tool of its own. A fillet OCCT fails at is tried again
+// in millimetres, then with a tool for each edge.
 std::unique_ptr<Operation> fillet_op(const Shape &solid, const ShapeList &edges, double radius, bool carry_on) {
   // A copy first: a fillet gone wrong can leave the solid it was given damaged.
   BRepBuilderAPI_Copy copier(solid.shape, Standard_True);
@@ -850,6 +881,7 @@ std::unique_ptr<Operation> fillet_op(const Shape &solid, const ShapeList &edges,
   } catch (const Standard_Failure &) {
   }
   if (!done) {
+    if (std::unique_ptr<Operation> op = of_copy(fillet_in_millimetres(copier.Shape(), copied(rounded), radius))) return op;
     if (std::unique_ptr<Operation> op = by_tools()) return op;
     throw std::runtime_error("fillet failed");
   }
