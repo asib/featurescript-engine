@@ -31,6 +31,9 @@ pub fn register(m: &mut GeomBuiltins) {
 
 /// How close (metres) an entity must come to a point to contain it.
 const CONTAINS_TOLERANCE: f64 = 1e-8;
+/// How far apart Onshape's kernel and OCCT may trace the same curve where curved faces cross: a micrometre, ten times
+/// the precision OCCT works to in the engine's metres.
+const KERNEL_TOLERANCE: f64 = 1e-6;
 
 pub fn tid_string(tid: Tid) -> String {
     format!("T{tid}")
@@ -582,31 +585,44 @@ fn resolve(model: &Model, query: &Value) -> R<Vec<EntityRef>> {
         "CONTAINS_POINT" => {
             let point = values::vec3(field(query, "point"), "qContainsPoint point")?;
             let vertex = occt::vertex(point).map_err(crate::occt_error)?;
-            let near = |shape: &occt::Shape| shape.distance(&vertex).is_ok_and(|d| d.distance <= CONTAINS_TOLERANCE);
             // A closed edge OCCT split at a seam vertex is shown as its first piece: the point may be on another
             // (where two balls meet, batch 127 c007).
             let mut pieces: std::collections::HashMap<usize, Vec<(occt::Shape, occt::Shape)>> = Default::default();
-            sub(model, query, "subquery")?
-                .into_iter()
-                .filter(|r| {
-                    let shape = model.shape(*r);
-                    if near(shape) {
-                        return true;
-                    }
-                    // A solid body contains the points inside it, which its distance to them doesn't show.
-                    if r.kind == EntityType::Body
-                        && model.bodies[r.body].body_type == crate::model::BodyType::Solid
-                        && shape.contains_point(point).unwrap_or(false)
-                    {
-                        return true;
-                    }
-                    if r.kind != EntityType::Edge {
-                        return false;
-                    }
-                    let hidden = pieces.entry(r.body).or_insert_with(|| model.bodies[r.body].shape.hidden_edge_pieces());
-                    hidden.iter().any(|(shown, piece)| shown.is_same(shape) && near(piece))
-                })
-                .collect()
+            let candidates = sub(model, query, "subquery")?;
+            let mut within = |tolerance: f64| -> Vec<EntityRef> {
+                let near = |shape: &occt::Shape| shape.distance(&vertex).is_ok_and(|d| d.distance <= tolerance);
+                candidates
+                    .iter()
+                    .copied()
+                    .filter(|r| {
+                        let shape = model.shape(*r);
+                        if near(shape) {
+                            return true;
+                        }
+                        // A solid body contains the points inside it, which its distance to them doesn't show.
+                        if r.kind == EntityType::Body
+                            && model.bodies[r.body].body_type == crate::model::BodyType::Solid
+                            && shape.contains_point(point).unwrap_or(false)
+                        {
+                            return true;
+                        }
+                        if r.kind != EntityType::Edge {
+                            return false;
+                        }
+                        let hidden =
+                            pieces.entry(r.body).or_insert_with(|| model.bodies[r.body].shape.hidden_edge_pieces());
+                        hidden.iter().any(|(shown, piece)| shown.is_same(shape) && near(piece))
+                    })
+                    .collect()
+            };
+            // Nothing that near: what lies within what the two kernels can differ by. A point Onshape took from one
+            // of its own edges is on that edge to its last digit, but an edge where curved faces cross is traced
+            // by each kernel to its own precision: the 22 edges the BT30 socket of the V72 enclosure chamfers are
+            // named by such points, and OCCT's run up to 0.2 µm from four of them.
+            match within(CONTAINS_TOLERANCE) {
+                found if found.is_empty() => within(KERNEL_TOLERANCE),
+                found => found,
+            }
         }
         // A sketch entity's edges, vertices or bodies. The operation id is the sketch's id, perhaps with "wireOp"
         // (its edges) appended.
