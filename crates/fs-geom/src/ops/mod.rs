@@ -505,12 +505,12 @@ fn names_mesh(model: &Model, definition: &Value) -> bool {
 /// what the body became at the end of the list, which is the order queries find bodies in; Onshape's bodies keep
 /// their places. The PAPR enclosure's V72 (asib/papr-enclosure-featurescript, generated/v72_enclosure.fs) extrudes
 /// eight inserts at once, later moves four of them and then the other four, and names all eight by their order in
-/// `qCreatedBy` of the extrude: Onshape has them as extruded, where the last moved came last here. A body's
-/// transient id says when it was made, and what replaces a body keeps its id; the pieces of a body cut apart are
-/// new.
+/// `qCreatedBy` of the extrude: Onshape has them as extruded, where the last moved came last here. A body's place
+/// says when it was made, and what replaces a body keeps its place; the pieces of a body cut apart take new
+/// places, the first of them with the body's id.
 fn in_order_made(model: &mut Model) {
-    if !model.bodies.is_sorted_by_key(|b| b.tid) {
-        model.bodies.sort_by_key(|b| b.tid);
+    if !model.bodies.is_sorted_by_key(|b| b.placed) {
+        model.bodies.sort_by_key(|b| b.placed);
     }
 }
 
@@ -1196,8 +1196,9 @@ fn boolean_bodies_with(
                 owner.unwrap_or(0)
             })
             .collect();
-        // An input left in one piece is still that body. One cut apart is gone, and its pieces are new bodies, in
-        // the order Onshape lists them ([`pieces_in_order`]).
+        // An input left in one piece is still that body, in its place. The pieces of one cut apart come after the
+        // bodies there are, in the order Onshape lists them ([`pieces_in_order`]); the first is still the body
+        // (in the composite parts it was in, with its mate connectors), the rest are new.
         let mut apart: Vec<Vec<Shape>> = vec![Vec::new(); input_bodies.len()];
         for (piece, owner) in pieces.into_iter().zip(owners) {
             apart[owner].push(piece);
@@ -1205,21 +1206,26 @@ fn boolean_bodies_with(
         for (owner, pieces) in apart.into_iter().enumerate() {
             let body = &input_bodies[owner];
             let whole = pieces.len() == 1;
-            for piece in pieces_in_order(body, pieces) {
-                results.push((piece, body.clone(), whole.then_some(body.tid), origins.clone()));
+            for (n, piece) in pieces_in_order(body, pieces).into_iter().enumerate() {
+                results.push((piece, body.clone(), (n == 0).then_some(body.tid), whole, origins.clone()));
             }
         }
     }
     model.remove_bodies(&consumed);
-    for (solid, body, tid, origins) in results {
+    let mut split_off: Vec<(crate::model::Tid, crate::model::Tid)> = Vec::new();
+    for (solid, body, tid, in_place, origins) in results {
         // A construction plane cut away by a subtraction stays construction (an extrude's cut, an aligned section's
         // cuts of default planes' copies: batches 092, 090); kept only where a tool is, by a subtraction of its
         // complement (a crop view, batches 092 c003, 037), or by another boolean, it's construction no longer. A
         // sketch's sheet stays a sketch's.
         let construction = body.construction && matches!(kind, BooleanKind::Subtraction);
-        let new = NewBody { body_type: BodyType::of(&solid), tid, construction, ..NewBody::replacing(&body, solid) };
+        let placed = in_place.then_some(body.placed);
+        let new = NewBody { body_type: BodyType::of(&solid), tid, placed, construction, ..NewBody::replacing(&body, solid) };
         model.add_body(new, &origins, &default, &|_| None);
         let b = model.bodies.len() - 1;
+        if tid.is_none() {
+            split_off.push((body.tid, model.bodies[b].tid));
+        }
         let updates: Vec<(usize, (Vec3, Vec3))> = model.bodies[b]
             .edges
             .iter()
@@ -1235,5 +1241,27 @@ fn boolean_bodies_with(
             });
         }
     }
+    join_composites(model, &split_off);
     Ok(())
+}
+
+/// The pieces split off bodies join the composite parts those bodies are in: `split_off` pairs each body's id with
+/// a new piece's. Onshape's composite part of a block and another, the block then cut in two, holds all three
+/// (asked in a FeatureScript evaluation, 2026-12-08).
+pub(crate) fn join_composites(model: &mut Model, split_off: &[(crate::model::Tid, crate::model::Tid)]) {
+    if split_off.is_empty() {
+        return;
+    }
+    for b in 0..model.bodies.len() {
+        let Some((members, closed)) = model.bodies[b].composite.clone() else { continue };
+        if !split_off.iter().any(|(body, _)| members.contains(body)) {
+            continue;
+        }
+        let mut joined = Vec::new();
+        for member in members.iter() {
+            joined.push(*member);
+            joined.extend(split_off.iter().filter(|(body, _)| body == member).map(|(_, piece)| *piece));
+        }
+        model.update_body(b, |composite| composite.composite = Some((joined.into(), closed)));
+    }
 }

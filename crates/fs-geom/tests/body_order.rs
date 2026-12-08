@@ -112,6 +112,25 @@ export function pieces(extent is array, slabs is array, height) returns array
     named(context, "C", [200, 0, 0], [210, 10, 10]);
     return listed(context);
 }
+
+// A block A and a block B in a composite part, then A cut in two: the box of each body the composite holds (where
+// it starts in x, and its span in z).
+export function composite() returns array
+{
+    var context = newContextWithDefaults(millimeter);
+    named(context, "A", [0, 0, 0], [10, 10, 30]);
+    named(context, "B", [20, 0, 0], [30, 10, 30]);
+    opCreateCompositePart(context, makeId("composite"), { "bodies" : qUnion([qCreatedBy(makeId("A"), EntityType.BODY), qCreatedBy(makeId("B"), EntityType.BODY)]), "closed" : false });
+    fCuboid(context, makeId("slab"), { "corner1" : vector(-5, -5, 9) * millimeter, "corner2" : vector(15, 15, 10) * millimeter });
+    opBoolean(context, makeId("cut"), { "tools" : qCreatedBy(makeId("slab"), EntityType.BODY), "targets" : qCreatedBy(makeId("A"), EntityType.BODY), "operationType" : BooleanOperationType.SUBTRACTION });
+    var found = [];
+    for (var member in evaluateQuery(context, qContainedInCompositeParts(qCreatedBy(makeId("composite"), EntityType.BODY))))
+    {
+        const bounds = evBox3d(context, { "topology" : member });
+        found = append(found, [roundToPrecision(bounds.minCorner[0] / millimeter, 2), roundToPrecision(bounds.minCorner[2] / millimeter, 2), roundToPrecision(bounds.maxCorner[2] / millimeter, 2)]);
+    }
+    return found;
+}
 "#;
 
 fn eval(call: &'static str) -> String {
@@ -197,4 +216,10 @@ fn the_pieces_of_a_body_cut_apart_come_after_the_bodies_there_were() {
         eval("pieces([10, 10, 30], [], 20)"),
         expected(&["0 , 0 , 0 , 10 , 10 , 20", "0 , 0 , 20 , 10 , 10 , 30"])
     );
+}
+
+#[test]
+fn a_composite_part_holds_every_piece_of_a_body_cut_apart() {
+    // Onshape's composite of A and B, A then cut in two, holds B and both pieces of A.
+    assert_eq!(eval("composite()"), "[ [ 20 , 0 , 30 ] , [ 0 , 0 , 9 ] , [ 0 , 10 , 30 ] ]");
 }

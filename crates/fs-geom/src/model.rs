@@ -252,6 +252,9 @@ pub type Properties = BTreeMap<Rc<str>, Value>;
 #[derive(Clone, Debug)]
 pub struct Body {
     pub tid: Tid,
+    /// Its place among the bodies: when it was made, or when the body it continues was cut apart. Queries find
+    /// bodies in this order.
+    pub placed: Tid,
     pub shape: Shape,
     pub body_type: BodyType,
     pub info: Rc<Info>,
@@ -343,6 +346,9 @@ pub struct NewBody {
     pub info: Rc<Info>,
     /// Keep this transient id, for a body an operation changed.
     pub tid: Option<Tid>,
+    /// Keep this place among the bodies, for a body an operation changed; `None` puts it after the bodies there
+    /// are, as a new body is put.
+    pub placed: Option<Tid>,
     pub construction: bool,
     pub sketch_plane: Option<Frame>,
     pub properties: Rc<Properties>,
@@ -366,6 +372,7 @@ impl NewBody {
             body_type,
             info,
             tid: None,
+            placed: None,
             construction: false,
             sketch_plane: None,
             properties: Rc::default(),
@@ -385,6 +392,7 @@ impl NewBody {
             body_type: old.body_type,
             info: old.info.clone(),
             tid: Some(old.tid),
+            placed: Some(old.placed),
             construction: old.construction,
             sketch_plane: old.sketch_plane,
             properties: old.properties.clone(),
@@ -436,9 +444,13 @@ impl Model {
         let faces = if composite { Vec::new() } else { entities(ShapeKind::Face) };
         let edges = if composite { Vec::new() } else { entities(ShapeKind::Edge) };
         let vertices = if composite { Vec::new() } else { entities(ShapeKind::Vertex) };
+        let kept = new.tid.is_some();
         let tid = new.tid.unwrap_or_else(|| self.new_tid());
+        // A body that keeps its id but not its place takes a new place.
+        let placed = new.placed.unwrap_or_else(|| if kept { self.new_tid() } else { tid });
         self.bodies.push(Rc::new(Body {
             tid,
+            placed,
             shape: new.shape,
             body_type: new.body_type,
             info: new.info,
