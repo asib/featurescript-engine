@@ -35,15 +35,38 @@ namespace occt {
 
 namespace {
 
-// The side of a plane with `normal . p <= offset` is the tool's.
+// The side of a plane with `normal . p <= offset` is the tool's. `faces` are the tool's faces in that plane.
 struct Side {
   gp_XYZ normal;
   double offset;
-  TopoDS_Face face;
+  TopoDS_Compound faces;
 };
 
 struct Triangle {
   int a, b, c;
+};
+
+// Points by where they are: the one within a few nanometres of a place, if there is one.
+struct Places {
+  static constexpr double cell = 1e-8;
+  std::map<std::array<long long, 3>, std::vector<int>> cells;
+  static std::array<long long, 3> cell_of(const gp_XYZ &p) {
+    return {static_cast<long long>(std::floor(p.X() / cell)), static_cast<long long>(std::floor(p.Y() / cell)),
+            static_cast<long long>(std::floor(p.Z() / cell))};
+  }
+  void add(const gp_XYZ &p, int point) { cells[cell_of(p)].push_back(point); }
+  int at(const std::vector<gp_XYZ> &points, const gp_XYZ &p) const {
+    const std::array<long long, 3> c = cell_of(p);
+    for (long long x = c[0] - 1; x <= c[0] + 1; ++x)
+      for (long long y = c[1] - 1; y <= c[1] + 1; ++y)
+        for (long long z = c[2] - 1; z <= c[2] + 1; ++z) {
+          const auto found = cells.find({x, y, z});
+          if (found == cells.end()) continue;
+          for (int point : found->second)
+            if ((points[point] - p).Modulus() < cell / 2) return point;
+        }
+    return -1;
+  }
 };
 
 // A mesh being cut: its points, shared by the triangles that meet at them.
@@ -152,7 +175,18 @@ std::vector<Side> sides_of(const TopoDS_Shape &tool) {
     const gp_Pln plane = surface.Plane();
     gp_XYZ normal = plane.XAxis().Direction().XYZ().Crossed(plane.YAxis().Direction().XYZ());
     if (face.Current().Orientation() == TopAbs_REVERSED) normal.Reverse();
-    sides.push_back({normal, normal.Dot(plane.Location().XYZ()), TopoDS::Face(face.Current())});
+    const double offset = normal.Dot(plane.Location().XYZ());
+    // Faces in one plane are one side: clipped against once, and capped once.
+    Side *same = nullptr;
+    for (Side &side : sides)
+      if ((side.normal - normal).Modulus() < 1e-9 && std::abs(side.offset - offset) < 1e-9) same = &side;
+    if (same == nullptr) {
+      TopoDS_Compound faces;
+      BRep_Builder().MakeCompound(faces);
+      sides.push_back({normal, offset, faces});
+      same = &sides.back();
+    }
+    BRep_Builder().Add(same->faces, face.Current());
   }
   if (sides.size() < 4) throw std::invalid_argument("a mesh is cut only by a solid tool");
   for (TopExp_Explorer vertex(tool, TopAbs_VERTEX); vertex.More(); vertex.Next()) {
@@ -204,8 +238,9 @@ std::vector<std::vector<int>> section(Cutting &cutting, const std::vector<Triang
 // The caps of one side: the flat faces closing the mesh where the side's plane cut it, as triangles facing along
 // `facing` (1: out of the tool, -1: into it). The mesh's section is made into faces, each outline with the holes
 // inside it, and where any of it lies past the tool's own face it is trimmed to that face. Each cap's triangles are
-// added to `caps` as a piece, their points to the cutting's.
-void cap(Cutting &cutting, const std::vector<std::vector<int>> &rings, int side, double facing,
+// added to `caps` as a piece. A cap's corners are the points of the rim it closes (`places` finds them), so the
+// body's faces share their points along a cut and a later cut finds the body closed; other points are added.
+void cap(Cutting &cutting, Places &places, const std::vector<std::vector<int>> &rings, int side, double facing,
          std::vector<std::vector<Triangle>> &caps) {
   const Side &on = cutting.sides[side];
   // OCCT's tolerances are sized for millimetres; the work is done at that scale.
@@ -267,7 +302,7 @@ void cap(Cutting &cutting, const std::vector<std::vector<int>> &rings, int side,
     // Some of the section lies past the tool's face: keep what the face covers.
     gp_Trsf up;
     up.SetScale(gp_Pnt(0, 0, 0), scale);
-    const TopoDS_Shape face = BRepBuilderAPI_Transform(on.face, up, Standard_True).Shape();
+    const TopoDS_Shape face = BRepBuilderAPI_Transform(on.faces, up, Standard_True).Shape();
     BRepAlgoAPI_Common common(faces, face);
     if (!common.IsDone()) throw std::invalid_argument("a mesh's section couldn't be trimmed to the tool's face");
     capping = common.Shape();
@@ -277,18 +312,27 @@ void cap(Cutting &cutting, const std::vector<std::vector<int>> &rings, int side,
     TopLoc_Location location;
     const Handle(Poly_Triangulation) mesh = BRep_Tool::Triangulation(TopoDS::Face(face.Current()), location);
     if (mesh.IsNull()) throw std::invalid_argument("a mesh's section couldn't be filled");
-    const int base = static_cast<int>(cutting.points.size());
-    for (int i = 1; i <= mesh->NbNodes(); ++i)
-      cutting.points.push_back(mesh->Node(i).Transformed(location.Transformation()).XYZ() / scale);
+    std::vector<int> node(mesh->NbNodes());
+    for (int i = 1; i <= mesh->NbNodes(); ++i) {
+      const gp_XYZ at = mesh->Node(i).Transformed(location.Transformation()).XYZ() / scale;
+      int point = places.at(cutting.points, at);
+      if (point < 0) {
+        cutting.points.push_back(at);
+        point = static_cast<int>(cutting.points.size()) - 1;
+        places.add(at, point);
+      }
+      node[i - 1] = point;
+    }
     // The triangles go anticlockwise seen along the cap's own normal; which way that points is found, not assumed.
     std::vector<Triangle> triangles;
     for (int i = 1; i <= mesh->NbTriangles(); ++i) {
       int a, b, c;
       mesh->Triangle(i).Get(a, b, c);
-      const gp_XYZ &pa = cutting.points[base + a - 1], &pb = cutting.points[base + b - 1],
-                   &pc = cutting.points[base + c - 1];
-      if ((pb - pa).Crossed(pc - pa).Dot(on.normal) * facing < 0.0) std::swap(b, c);
-      triangles.push_back({base + a - 1, base + b - 1, base + c - 1});
+      Triangle t{node[a - 1], node[b - 1], node[c - 1]};
+      if (t.a == t.b || t.b == t.c || t.c == t.a) continue;
+      const gp_XYZ &pa = cutting.points[t.a], &pb = cutting.points[t.b], &pc = cutting.points[t.c];
+      if ((pb - pa).Crossed(pc - pa).Dot(on.normal) * facing < 0.0) std::swap(t.b, t.c);
+      triangles.push_back(t);
     }
     if (!triangles.empty()) caps.push_back(std::move(triangles));
   }
@@ -297,16 +341,20 @@ void cap(Cutting &cutting, const std::vector<std::vector<int>> &rings, int side,
 }  // namespace
 
 // A mesh body without what lies inside a tool, or (`keep_inside`) with only that: a body of triangles, with a face
-// for each piece of the mesh left and a flat face for each cut the tool's faces made. Onshape cuts a mesh this way:
-// the PAPR enclosure's section through its battery terminals cuts the battery scan off at a plane, leaving a solid
-// of two faces, the scan below the plane and the flat cut. Returns a shape with no faces when nothing is left.
-// Throws for a tool that isn't a convex solid with flat faces.
+// for each piece left of each of the mesh's faces and a flat face for each cut the tool's faces made. Onshape cuts
+// a mesh this way: the PAPR enclosure's section through its battery terminals cuts the battery scan off at a
+// plane, leaving a solid of two faces, the scan below the plane and the flat cut. Returns the mesh itself when the
+// tool takes nothing from it, and a shape with no faces when nothing is left. Throws for a tool that isn't a convex
+// solid with flat faces.
 std::unique_ptr<Shape> mesh_cut(const Shape &mesh, const Shape &tool, bool keep_inside) {
   Cutting cutting;
   cutting.sides = sides_of(tool.shape);
   // The mesh's triangles, over points shared wherever their coordinates are the same.
   std::map<std::array<double, 3>, int> point_at;
   std::vector<Triangle> triangles;
+  // The face each triangle is of: a face stays a face of its own, however it is cut.
+  std::vector<int> face_of;
+  int face_count = 0;
   bool closed = false;
   for (TopExp_Explorer solid(mesh.shape, TopAbs_SOLID); solid.More(); solid.Next()) closed = true;
   for (TopExp_Explorer face(mesh.shape, TopAbs_FACE); face.More(); face.Next()) {
@@ -326,15 +374,20 @@ std::unique_ptr<Shape> mesh_cut(const Shape &mesh, const Shape &tool, bool keep_
       part->Triangle(i).Get(a, b, c);
       if (face.Current().Orientation() == TopAbs_REVERSED) std::swap(b, c);
       const Triangle t{points[a - 1], points[b - 1], points[c - 1]};
-      if (t.a != t.b && t.b != t.c && t.c != t.a) triangles.push_back(t);
+      if (t.a == t.b || t.b == t.c || t.c == t.a) continue;
+      triangles.push_back(t);
+      face_of.push_back(face_count);
     }
+    ++face_count;
   }
   const int side_count = static_cast<int>(cutting.sides.size());
   // What is kept of each triangle: outside the tool, what lies beyond any side; inside it, what lies within all.
-  std::vector<Triangle> kept;
-  std::vector<bool> cuts(cutting.sides.size(), false);
+  std::vector<std::vector<Triangle>> kept(face_count);
+  bool changed = false;
   std::vector<int> polygon, inside, outside;
-  for (const Triangle &t : triangles) {
+  for (size_t index = 0; index < triangles.size(); ++index) {
+    const Triangle &t = triangles[index];
+    std::vector<Triangle> &kept_here = kept[face_of[index]];
     bool clear = false, whole = true;
     for (int side = 0; side < side_count; ++side) {
       const int beyond = !cutting.within(t.a, side) + !cutting.within(t.b, side) + !cutting.within(t.c, side);
@@ -342,37 +395,52 @@ std::unique_ptr<Shape> mesh_cut(const Shape &mesh, const Shape &tool, bool keep_
       whole = whole && beyond == 0;
     }
     if (clear || whole) {
-      if (clear != keep_inside) kept.push_back(t);
+      if (clear != keep_inside)
+        kept_here.push_back(t);
+      else
+        changed = true;
       continue;
     }
+    changed = true;
     polygon = {t.a, t.b, t.c};
     for (int side = 0; side < side_count && polygon.size() >= 3; ++side) {
       cutting.split(polygon, side, inside, outside);
-      if (!keep_inside) fan(outside, kept);
+      if (!keep_inside) fan(outside, kept_here);
       polygon = inside;
     }
-    if (keep_inside) fan(polygon, kept);
+    if (keep_inside) fan(polygon, kept_here);
   }
   // A side whose plane crosses the mesh is capped where the tool's face lies in the mesh.
   std::vector<std::vector<Triangle>> caps;
   if (closed) {
+    Places places;
+    for (size_t point = 0; point < cutting.points.size(); ++point) places.add(cutting.points[point], static_cast<int>(point));
     for (int side = 0; side < side_count; ++side) {
+      const size_t before = cutting.points.size();
       const auto rings = section(cutting, triangles, side);
+      for (size_t point = before; point < cutting.points.size(); ++point) places.add(cutting.points[point], static_cast<int>(point));
       if (rings.empty()) continue;
       try {
-        cap(cutting, rings, side, keep_inside ? 1.0 : -1.0, caps);
+        cap(cutting, places, rings, side, keep_inside ? 1.0 : -1.0, caps);
       } catch (const Standard_Failure &failure) {
         throw std::invalid_argument(std::string("a mesh's section couldn't be capped: ") + failure.GetMessageString());
       }
     }
   }
+  // A tool that takes nothing from the mesh and cuts no face of it leaves the mesh as it was.
+  if (!changed && caps.empty()) return wrap(mesh.shape);
+  // A cut of what is kept leaves its cap; a tool inside the mesh's material leaves only caps, which make a void in
+  // the mesh, or, keeping the inside, the tool's own shape. Without anything kept, a cut outside has left nothing.
+  bool any = false;
+  for (const auto &of_face : kept) any = any || !of_face.empty();
   BRep_Builder builder;
   TopoDS_Shell shell;
   builder.MakeShell(shell);
-  for (const auto &piece : pieces_of(kept, cutting.points.size())) builder.Add(shell, mesh_face(cutting.points, piece));
-  if (!kept.empty())
+  for (const auto &of_face : kept)
+    for (const auto &piece : pieces_of(of_face, cutting.points.size())) builder.Add(shell, mesh_face(cutting.points, piece));
+  if (any || keep_inside)
     for (const auto &piece : caps) builder.Add(shell, mesh_face(cutting.points, piece));
-  if (!closed || kept.empty()) return wrap(shell);
+  if (!closed || !TopExp_Explorer(shell, TopAbs_FACE).More()) return wrap(shell);
   shell.Closed(Standard_True);
   TopoDS_Solid solid;
   builder.MakeSolid(solid);

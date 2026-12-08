@@ -1,6 +1,7 @@
 // Modelling operations beyond extrude and booleans: revolve, primitives, splitting and general transforms.
 
 #include "occt/cpp/occt.h"
+#include <mutex>
 
 #include <BRepGProp.hxx>
 #include <GeomAdaptor_Surface.hxx>
@@ -124,9 +125,6 @@
 #include <TopTools_MapOfShape.hxx>
 #include <TopTools_MapIteratorOfMapOfShape.hxx>
 #include <ShapeBuild_ReShape.hxx>
-#include <GeomAPI_IntSS.hxx>
-#include <GeomAPI_ProjectPointOnCurve.hxx>
-#include <GeomAdaptor_Curve.hxx>
 #include <ShapeAnalysis_Surface.hxx>
 #include <Precision.hxx>
 #include <gp_Ax1.hxx>
@@ -282,7 +280,8 @@ std::unique_ptr<Operation> transform_op(const Shape &s, const Transform &t) {
     check_done(maker, "transform");
     op->history = new BRepTools_History(arguments, maker);
     op->result = maker.Shape();
-    if (trsf.IsNegative()) {
+    // (A mesh has no surfaces to put right, and OCCT crashes looking for them.)
+    if (trsf.IsNegative() && !is_mesh(s.shape)) {
       // A mirror leaves surfaces with left-handed axes, which won't merge with coplanar neighbours (a sheet
       // metal tab turned over onto its wall, batch 013): make them right-handed, keeping where everything went.
       BRepTools_Modifier modifier(op->result, new ShapeCustom_DirectModification);
@@ -833,34 +832,6 @@ gp_Pnt off_surface(const Handle(Geom_Surface) &surface, const gp_Pnt &point, dou
   return point.Translated(du.Crossed(dv).Normalized() * distance);
 }
 
-// How near a curve comes to a point, and where: at the foot of a perpendicular or at an end.
-double closest_on(const Handle(Geom_Curve) &curve, const gp_Pnt &point, double &at) {
-  double best = 1e300;
-  GeomAPI_ProjectPointOnCurve foot(point, curve);
-  if (foot.NbPoints() > 0) {
-    best = foot.LowerDistance();
-    at = foot.LowerDistanceParameter();
-  }
-  for (double end : {curve->FirstParameter(), curve->LastParameter()}) {
-    const double away = curve->Value(end).Distance(point);
-    if (away < best) {
-      best = away;
-      at = end;
-    }
-  }
-  return best;
-}
-
-// A stretch of a curve, from one parameter to another.
-struct Stretch {
-  Handle(Geom_Curve) curve;
-  double from, to;
-  double length() const {
-    GeomAdaptor_Curve along(curve);
-    return GCPnts_AbscissaPoint::Length(along, std::min(from, to), std::max(from, to));
-  }
-};
-
 // A fillet's faces that run to a point, each swapped for the surface a ball of the fillet's radius sweeps rolling
 // on the two faces beside it. Where two faces come to be tangent along the edge between them, a fillet of that
 // edge narrows to nothing there, and OCCT's face for it joins the fillet's last full section to that point with a
@@ -869,24 +840,31 @@ struct Stretch {
 // face there lies on the ball's surface to the 0.1 µm its STEP export is written to, and has 15.4825 mm² where
 // OCCT's has 13.09; the enclosure's case was 2.8 mm³ under Onshape's over four such tips.
 //
-// The ball's centre keeps to both faces' offsets by the radius, so its path is where those two surfaces meet. The
-// new surface is lofted through arcs about centres along that path, each from where the ball touches one face to
-// where it touches the other, and ends at the tip. It takes the old face's place, between the fillet's start edge
+// The ball's centre is the radius off both faces. Centres are found along the fillet, each from a point of the
+// old face's edge on one of the faces: off that face by the radius there, then brought onto both faces' offsets.
+// (Where the two offsets meet is a curve OCCT can find, but loosely near the tip, where they touch: on the
+// anchor's shapes at a radius of 1 the curve OCCT gives passes the tip's centre 0.2 mm off.) The new surface is
+// lofted through arcs about those centres, each from where the ball touches one face to where it touches the
+// other, and ends at the tip. It takes the old face's place, between the fillet's start edge
 // and two new edges along the faces, and the faces beside it are bounded by those. `fillet_faces` are the faces
 // the fillet made; `history` takes the changes. In the solid's own units, which must suit OCCT (millimetres).
-// The solid is returned as it was if no face needs it or the result isn't valid.
-TopoDS_Shape with_ball_tips(const TopoDS_Shape &solid, const TopTools_MapOfShape &fillet_faces, double radius,
+// The solid given is returned, untouched, if no face needs it or the result isn't valid.
+TopoDS_Shape with_ball_tips(const TopoDS_Shape &given, const TopTools_MapOfShape &fillet_faces, double radius,
                             Handle(BRepTools_History) &history) {
   const int sections = 32;
   // How far off the ball's surface a face's middle may be and be left alone.
   const double good = 1e-5 * radius;
+  // The work is on a copy: the healing below gives edges curves on the new faces, and the solid given, which may
+  // be shared, stays as it was whether or not the copy comes out valid.
+  BRepBuilderAPI_Copy copier(given, Standard_True);
+  const TopoDS_Shape solid = copier.Shape();
   TopTools_IndexedDataMapOfShapeListOfShape faces_of;
   TopExp::MapShapesAndAncestors(solid, TopAbs_EDGE, TopAbs_FACE, faces_of);
   Handle(BRepTools_ReShape) reshape = new BRepTools_ReShape;
   bool swapped = false;
   for (TopTools_MapIteratorOfMapOfShape each(fillet_faces); each.More(); each.Next()) {
     try {
-      const TopoDS_Face face = TopoDS::Face(each.Value());
+      const TopoDS_Face face = TopoDS::Face(copier.ModifiedShape(each.Value()));
       // A tip: a degenerate edge, with three real edges round the face.
       TopoDS_Edge tip_edge;
       std::vector<TopoDS_Edge> real;
@@ -922,75 +900,20 @@ TopoDS_Shape with_ball_tips(const TopoDS_Shape &solid, const TopTools_MapOfShape
       }
       if (found != 2 || start_edge.IsNull() || support[0].IsNull() || support[1].IsNull()) continue;
       // The ball is on the side of each face that the other face's start lies on.
-      Handle(Geom_Surface) offsets[2];
       double side[2];
-      for (int k = 0; k < 2; ++k) {
+      for (int k = 0; k < 2; ++k)
         side[k] = off_surface(support[k], from[k], 1.0).Distance(from[1 - k]) < off_surface(support[k], from[k], -1.0).Distance(from[1 - k]) ? 1.0 : -1.0;
-        offsets[k] = new Geom_OffsetSurface(support[k], side[k] * radius);
-      }
       const gp_Pnt start_centre = off_surface(support[0], from[0], side[0] * radius);
-      const gp_Pnt end_centre = off_surface(support[0], tip_at, side[0] * radius);
       if (std::abs(start_centre.Distance(from[1]) - radius) > 1e-4 * radius) continue;
-      // The ball's path: the shortest way from the start centre to the end centre along one of the curves where
-      // the offsets meet, or along two that meet end to end. The curves are good to their tolerance and stop a
-      // little short of the end centre, where the two offsets touch.
-      GeomAPI_IntSS meet(offsets[0], offsets[1], 1e-9);
-      if (!meet.IsDone()) continue;
-      const double near = 1e-3 * radius;
-      std::vector<Stretch> path;
-      double shortest = 1e300;
-      for (int i = 1; i <= meet.NbLines(); ++i) {
-        const Handle(Geom_Curve) first = meet.Line(i);
-        double from_at = 0;
-        if (closest_on(first, start_centre, from_at) > near) continue;
-        for (int j = 1; j <= meet.NbLines(); ++j) {
-          const Handle(Geom_Curve) second = meet.Line(j);
-          double to_at = 0;
-          if (closest_on(second, end_centre, to_at) > near) continue;
-          std::vector<Stretch> way;
-          if (i == j) way.push_back({first, from_at, to_at});
-          for (double end : {first->FirstParameter(), first->LastParameter()})
-            for (double begin : {second->FirstParameter(), second->LastParameter()})
-              if (way.empty() && first->Value(end).Distance(second->Value(begin)) < near) {
-                way.push_back({first, from_at, end});
-                way.push_back({second, begin, to_at});
-              }
-          for (size_t k = way.size(); k-- > 0;)
-            if (way[k].length() < 1e-9 * radius) way.erase(way.begin() + k);
-          double total = 0;
-          for (const Stretch &stretch : way) total += stretch.length();
-          if (!way.empty() && total < shortest) {
-            shortest = total;
-            path = way;
-          }
-        }
-      }
-      if (path.empty()) continue;
-      // A face already on the ball's surface is left as it is.
-      {
-        BRepAdaptor_Surface surface(face);
-        double u0, u1, v0, v1;
-        BRepTools::UVBounds(face, u0, u1, v0, v1);
-        const gp_Pnt middle = surface.Value((u0 + u1) / 2, (v0 + v1) / 2);
-        double off = 1e300, at = 0;
-        for (const Stretch &stretch : path) off = std::min(off, std::abs(closest_on(stretch.curve, middle, at) - radius));
-        if (off < good) continue;
-      }
-      // The centre a fraction of the way along the path, brought to the radius off both faces.
-      const auto centre_at = [&](double fraction) {
-        double along = fraction * shortest;
-        gp_Pnt centre = end_centre;
-        for (size_t k = 0; k < path.size(); ++k) {
-          const double length = path[k].length();
-          if (along <= length || k + 1 == path.size()) {
-            GeomAdaptor_Curve curve(path[k].curve);
-            GCPnts_AbscissaPoint point(curve, path[k].to > path[k].from ? along : -along, path[k].from);
-            centre = path[k].curve->Value(point.IsDone() ? point.Parameter() : path[k].to);
-            break;
-          }
-          along -= length;
-        }
-        for (int pass = 0; pass < 30; ++pass) {
+      // The centre a fraction of the way along the fillet: off the first face by the radius at a point of the old
+      // face's edge there, then brought to the radius off both faces. `false` if it doesn't settle.
+      BRepAdaptor_Curve guide(sides[0]);
+      const bool tip_last = TopExp::LastVertex(sides[0]).IsSame(tip);
+      const double guide_from = tip_last ? guide.FirstParameter() : guide.LastParameter();
+      const double guide_to = tip_last ? guide.LastParameter() : guide.FirstParameter();
+      const auto centre_at = [&](double fraction, gp_Pnt &centre) {
+        centre = off_surface(support[0], guide.Value(guide_from + (guide_to - guide_from) * fraction), side[0] * radius);
+        for (int pass = 0; pass < 200; ++pass) {
           double off = 0;
           for (int k = 0; k < 2; ++k) {
             const gp_Pnt touch = nearest_on(support[k], centre);
@@ -998,15 +921,24 @@ TopoDS_Shape with_ball_tips(const TopoDS_Shape &solid, const TopTools_MapOfShape
             off = std::max(off, std::abs(gap));
             centre.Translate(gp_Vec(centre, touch).Normalized() * gap);
           }
-          if (off < 1e-11 * radius) break;
+          if (off < 1e-10 * radius) return true;
         }
-        return centre;
+        return false;
       };
+      // A face already on the ball's surface is left as it is: half way along, the ball's centre is the radius
+      // off it.
+      {
+        gp_Pnt centre;
+        if (!centre_at(0.5, centre)) continue;
+        const double off = std::abs(centre.Distance(nearest_on(BRep_Tool::Surface(face), centre)) - radius);
+        if (off < good) continue;
+      }
       BRepOffsetAPI_ThruSections loft(Standard_False, Standard_False, 1e-9 * radius);
       loft.CheckCompatibility(Standard_False);
       int arcs = 0;
       for (int n = 0; n < sections; ++n) {
-        const gp_Pnt centre = n == 0 ? start_centre : centre_at(double(n) / sections);
+        gp_Pnt centre = start_centre;
+        if (n > 0 && !centre_at(double(n) / sections, centre)) continue;
         const gp_Pnt a = nearest_on(support[0], centre), b = nearest_on(support[1], centre);
         const gp_Vec middle = (gp_Vec(centre, a) + gp_Vec(centre, b)).Normalized();
         GC_MakeArcOfCircle arc(a, centre.Translated(middle * radius), b);
@@ -1071,19 +1003,20 @@ TopoDS_Shape with_ball_tips(const TopoDS_Shape &solid, const TopTools_MapOfShape
     } catch (const Standard_Failure &) {
     }
   }
-  if (!swapped) return solid;
+  if (!swapped) return given;
   try {
     // The healing gives the new edges their curves on the faces and the new face its edge at the tip.
     Handle(ShapeFix_Shape) fix = new ShapeFix_Shape(reshape->Apply(solid));
     fix->SetContext(new ShapeBuild_ReShape);
     fix->Perform();
     const TopoDS_Shape fixed = fix->Shape();
-    if (fixed.IsNull() || !BRepCheck_Analyzer(fixed).IsValid()) return solid;
+    if (fixed.IsNull() || !BRepCheck_Analyzer(fixed).IsValid()) return given;
+    history->Merge(new BRepTools_History(one(given), copier));
     history->Merge(reshape->History());
     history->Merge(fix->Context()->History());
     return fixed;
   } catch (const Standard_Failure &) {
-    return solid;
+    return given;
   }
 }
 
@@ -1093,6 +1026,12 @@ TopoDS_Shape with_ball_tips(const TopoDS_Shape &solid, const TopTools_MapOfShape
 // and the fillet has no width). Null if OCCT fails at that scale too.
 std::unique_ptr<Operation> fillet_in_millimetres(const TopoDS_Shape &solid, const TopTools_ListOfShape &edges,
                                                  double radius) {
+  // One at a time: two of these fillets running at once in one process fail now and then (two tests of one file,
+  // each filleting the anchor's shapes), which OCCT's fillet or the healing after it must share something for.
+#ifndef __EMSCRIPTEN__
+  static std::mutex one_at_a_time;
+  std::lock_guard<std::mutex> alone(one_at_a_time);
+#endif
   try {
     gp_Trsf up;
     up.SetScale(gp_Pnt(0, 0, 0), 1000.0);
@@ -1101,20 +1040,24 @@ std::unique_ptr<Operation> fillet_in_millimetres(const TopoDS_Shape &solid, cons
     for (const TopoDS_Shape &e : edges) maker.Add(radius * 1000.0, TopoDS::Edge(grow.ModifiedShape(e)));
     maker.Build();
     if (!maker.IsDone() || maker.Shape().IsNull()) return nullptr;
-    auto op = std::make_unique<Operation>();
-    op->history = new BRepTools_History(one(solid), grow);
-    op->history->Merge(new BRepTools_History(one(grow.Shape()), maker));
     // Where the fillet runs to a point, the face OCCT ends it with gives way to the rolling ball's.
     TopTools_MapOfShape fillet_faces;
     for (const TopoDS_Shape &e : edges)
       for (const TopoDS_Shape &made : maker.Generated(grow.ModifiedShape(e)))
         if (made.ShapeType() == TopAbs_FACE) fillet_faces.Add(made);
-    const TopoDS_Shape filleted = with_ball_tips(maker.Shape(), fillet_faces, radius * 1000.0, op->history);
-    BRepBuilderAPI_Transform shrink(filleted, up.Inverted(), Standard_True);
-    op->history->Merge(new BRepTools_History(one(filleted), shrink));
-    op->result = shrink.Shape();
-    if (!BRepCheck_Analyzer(op->result).IsValid()) return nullptr;
-    return op;
+    // Brought back to size, with the ball's tips if the result is valid with them, else as OCCT made it.
+    for (const bool tips : {true, false}) {
+      auto op = std::make_unique<Operation>();
+      op->history = new BRepTools_History(one(solid), grow);
+      op->history->Merge(new BRepTools_History(one(grow.Shape()), maker));
+      const TopoDS_Shape filleted = tips ? with_ball_tips(maker.Shape(), fillet_faces, radius * 1000.0, op->history) : maker.Shape();
+      BRepBuilderAPI_Transform shrink(filleted, up.Inverted(), Standard_True);
+      op->history->Merge(new BRepTools_History(one(filleted), shrink));
+      op->result = shrink.Shape();
+      if (BRepCheck_Analyzer(op->result).IsValid()) return op;
+      if (tips && filleted.IsSame(maker.Shape())) break;
+    }
+    return nullptr;
   } catch (const Standard_Failure &) {
     return nullptr;
   }
