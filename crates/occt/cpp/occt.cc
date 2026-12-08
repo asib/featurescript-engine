@@ -38,6 +38,7 @@
 #include <BRep_Builder.hxx>
 #include <BRep_Tool.hxx>
 #include <BRepMesh_IncrementalMesh.hxx>
+#include <Poly_Triangle.hxx>
 #include <Poly_Triangulation.hxx>
 #include <Geom_Curve.hxx>
 #include <Bnd_Box.hxx>
@@ -77,6 +78,13 @@
 #include <GCPnts_AbscissaPoint.hxx>
 #include <gp_Elips.hxx>
 #include <TopoDS_Iterator.hxx>
+#include <TopoDS_Wire.hxx>
+#include <ShapeFix_Solid.hxx>
+#include <BRepBuilderAPI_Sewing.hxx>
+#include <ShapeAnalysis_FreeBounds.hxx>
+#include <Standard_Failure.hxx>
+#include <TopoDS_Solid.hxx>
+#include <TopoDS_Shell.hxx>
 #include <BRep_CurveRepresentation.hxx>
 #include <BRep_GCurve.hxx>
 #include <BRep_ListIteratorOfListOfCurveRepresentation.hxx>
@@ -986,6 +994,16 @@ bool has_spindle_torus(const TopoDS_Shape &shape) {
 }  // namespace
 
 Box3 bounding_box(const Shape &s, bool precise) {
+  // A mesh's box is its triangles'.
+  if (is_mesh(s.shape)) {
+    Bnd_Box box;
+    BRepBndLib::Add(s.shape, box, Standard_True);
+    if (box.IsVoid()) return Box3{Vec3{0, 0, 0}, Vec3{0, 0, 0}, true};
+    box.SetGap(0.0);
+    double lo[3], hi[3];
+    box.Get(lo[0], lo[1], lo[2], hi[0], hi[1], hi[2]);
+    return Box3{Vec3{lo[0], lo[1], lo[2]}, Vec3{hi[0], hi[1], hi[2]}, false};
+  }
   // OCCT's boxes of B-spline faces can miss part of the face (a scaled sphere moved away from the origin loses a
   // sliver), even loose ones, so each side of a shape with such faces is measured exactly below: the distance from
   // a plane just outside the box to the shape. Its box here only has to say roughly where it is, so it's the quick
@@ -1008,6 +1026,7 @@ Box3 bounding_box(const Shape &s, bool precise) {
     double margin = size;
     // A side that can't be measured is the optimal box's.
     Bnd_Box fallback;
+    bool fallback_tried = false;
     for (int axis = 0; axis < 3; ++axis) {
       for (int side = 0; side < 2; ++side) {
         gp_Dir normal(axis == 0, axis == 1, axis == 2);
@@ -1016,18 +1035,33 @@ Box3 bounding_box(const Shape &s, bool precise) {
         origin.SetCoord(axis + 1, at);
         double reach = 4 * size;
         TopoDS_Face plane = BRepBuilderAPI_MakeFace(gp_Pln(origin, normal), -reach, reach, -reach, reach).Face();
-        BRepExtrema_DistShapeShape extrema(plane, s.shape);
-        if (!extrema.IsDone() || extrema.NbSolution() == 0) {
-          if (fallback.IsVoid()) optimal(fallback);
-          if (fallback.IsVoid()) continue;
+        // The plane is `margin` clear of the quick box, so a distance far short of that is no measurement: OCCT
+        // finds one of zero, or throws, at a face it couldn't read (an imported switch's domed rivets, whose
+        // healing fails). Such a side is the optimal box's, or failing that too, the quick box's.
+        double distance = -1;
+        try {
+          BRepExtrema_DistShapeShape extrema(plane, s.shape);
+          if (extrema.IsDone() && extrema.NbSolution() > 0) distance = extrema.Value();
+        } catch (const Standard_Failure &) {
+        }
+        if (distance < margin / 2) {
+          if (!fallback_tried) {
+            fallback_tried = true;
+            try {
+              optimal(fallback);
+            } catch (const Standard_Failure &) {
+              fallback.SetVoid();
+            }
+          }
+          if (fallback.IsVoid() || fallback.IsOpen()) continue;
           const gp_Pnt corner = side == 0 ? fallback.CornerMin() : fallback.CornerMax();
           (side == 0 ? lo : hi)[axis] = corner.Coord(axis + 1);
           continue;
         }
         if (side == 0)
-          lo[axis] = at + extrema.Value();
+          lo[axis] = at + distance;
         else
-          hi[axis] = at - extrema.Value();
+          hi[axis] = at - distance;
       }
     }
   }
@@ -1178,6 +1212,11 @@ constexpr double GPROP_EPS = 1e-12;
 
 // The volume properties of a shape's closed shells, integrated until the error estimated is within `eps` of them.
 static void volume_properties(const TopoDS_Shape &input, GProp_GProps &props, double eps = GPROP_EPS) {
+  // A mesh's volume is its triangles', which OCCT sums for faces with no surface.
+  if (is_mesh(input)) {
+    BRepGProp::VolumeProperties(input, props);
+    return;
+  }
   const TopoDS_Shape shape = with_accurate_pcurves(input);
   if (has_free_form_faces(shape))
     BRepGProp::VolumeProperties(faces_for_integration(shape, true), props, eps);
@@ -1199,6 +1238,10 @@ double shape_volume_within(const Shape &s, double eps) {
 
 double shape_area(const Shape &s) {
   GProp_GProps props;
+  if (is_mesh(s.shape)) {
+    BRepGProp::SurfaceProperties(s.shape, props);
+    return props.Mass();
+  }
   const TopoDS_Shape shape = with_accurate_pcurves(s.shape);
   if (has_free_form_faces(shape))
     BRepGProp::SurfaceProperties(faces_for_integration(shape, false), props, GPROP_EPS, Standard_True);
@@ -1542,8 +1585,107 @@ void write_step(const ShapeList &shapes, const rust::Vec<rust::String> &names, r
   XCAFApp_Application::GetApplication()->Close(document);
 }
 
-// Reads every MANIFOLD_SOLID_BREP of a STEP file, in metres, with the name written on it.
-std::unique_ptr<ShapeList> read_step(rust::Str path, rust::Vec<rust::String> &names) {
+// A body of triangles and no surfaces, as an uploaded mesh (an STL) comes in: one face holding them all, in a
+// closed shell in a solid if `closed`, else in a shell. `nodes` are x, y, z in metres; `triangles` three node
+// indices each, from 0, anticlockwise seen from outside.
+std::unique_ptr<Shape> mesh_body(rust::Slice<const double> nodes, rust::Slice<const uint32_t> triangles, bool closed) {
+  const int node_count = static_cast<int>(nodes.size() / 3), triangle_count = static_cast<int>(triangles.size() / 3);
+  if (node_count < 3 || triangle_count < 1) throw std::invalid_argument("a mesh needs a triangle");
+  Handle(Poly_Triangulation) mesh = new Poly_Triangulation(node_count, triangle_count, Standard_False);
+  for (int i = 0; i < node_count; ++i) mesh->SetNode(i + 1, gp_Pnt(nodes[3 * i], nodes[3 * i + 1], nodes[3 * i + 2]));
+  for (int i = 0; i < triangle_count; ++i) {
+    const uint32_t a = triangles[3 * i], b = triangles[3 * i + 1], c = triangles[3 * i + 2];
+    if (a >= nodes.size() / 3 || b >= nodes.size() / 3 || c >= nodes.size() / 3)
+      throw std::invalid_argument("a mesh triangle names a node that isn't there");
+    mesh->SetTriangle(i + 1, Poly_Triangle(static_cast<int>(a) + 1, static_cast<int>(b) + 1, static_cast<int>(c) + 1));
+  }
+  BRep_Builder builder;
+  TopoDS_Face face;
+  builder.MakeFace(face, mesh);
+  TopoDS_Shell shell;
+  builder.MakeShell(shell);
+  builder.Add(shell, face);
+  if (!closed) return wrap(shell);
+  shell.Closed(Standard_True);
+  TopoDS_Solid solid;
+  builder.MakeSolid(solid);
+  builder.Add(solid, shell);
+  return wrap(solid);
+}
+
+bool shape_is_mesh(const Shape &s) { return is_mesh(s.shape); }
+
+namespace {
+
+// A solid without the faces OCCT's reader left with no boundary, and without the shells that leaves empty. Such a
+// face would be its whole surface, and a plane's box has no end. (OCCT's healing strips the boundary from faces a
+// few micrometres across: the lettering on a relay in the PAPR enclosure's boards, eight of its 527 faces.)
+TopoDS_Shape without_unbounded_faces(const TopoDS_Shape &solid) {
+  Handle(BRepTools_ReShape) reshape = new BRepTools_ReShape;
+  bool found = false;
+  for (TopExp_Explorer shell(solid, TopAbs_SHELL); shell.More(); shell.Next()) {
+    bool kept = false;
+    for (TopExp_Explorer face(shell.Current(), TopAbs_FACE); face.More(); face.Next()) {
+      if (TopExp_Explorer(face.Current(), TopAbs_WIRE).More()) {
+        kept = true;
+        continue;
+      }
+      reshape->Remove(face.Current());
+      found = true;
+    }
+    if (!kept) reshape->Remove(shell.Current());
+  }
+  return found ? reshape->Apply(solid) : solid;
+}
+
+// What the reader made of a MANIFOLD_SOLID_BREP, as a solid. When OCCT can't read some of its faces it hands back
+// the rest as a shell; the part is still the solid its file says it is. Each hole the lost faces leave is capped
+// flat where its rim lies in a plane, which closes the shell (a tact switch on one of the PAPR enclosure's boards
+// loses its four domed rivets, 0.8 mm³ of its 109.7). A shell that still isn't closed is the solid's as it is.
+TopoDS_Shape as_solid(const TopoDS_Shape &shape) {
+  if (TopExp_Explorer(shape, TopAbs_SOLID).More()) return shape;
+  if (!TopExp_Explorer(shape, TopAbs_SHELL).More()) return shape;
+  try {
+    ShapeAnalysis_FreeBounds bounds(shape, Standard_False, Standard_False);
+    BRepBuilderAPI_Sewing sewing(1e-7);
+    sewing.Add(shape);
+    for (TopExp_Explorer rim(bounds.GetClosedWires(), TopAbs_WIRE); rim.More(); rim.Next()) {
+      BRepBuilderAPI_MakeFace cap(TopoDS::Wire(rim.Current()), Standard_True);
+      if (cap.IsDone()) sewing.Add(cap.Face());
+    }
+    sewing.Perform();
+    const TopoDS_Shape sewn = sewing.SewedShape();
+    if (sewn.ShapeType() == TopAbs_SHELL && sewing.NbFreeEdges() == 0) {
+      const TopoDS_Solid capped = ShapeFix_Solid().SolidFromShell(TopoDS::Shell(sewn));
+      if (BRepCheck_Analyzer(capped).IsValid()) return capped;
+    }
+  } catch (const Standard_Failure &) {
+  }
+  BRep_Builder builder;
+  TopoDS_Solid solid;
+  builder.MakeSolid(solid);
+  for (TopExp_Explorer shell(shape, TopAbs_SHELL); shell.More(); shell.Next()) builder.Add(solid, shell.Current());
+  return solid;
+}
+
+// Every solid under a shape the reader transferred, where the file's assembly puts it: a component used twice is
+// found twice, each with its own placement.
+void placed_solids(const TopoDS_Shape &shape, std::vector<TopoDS_Shape> &out) {
+  if (shape.ShapeType() == TopAbs_SOLID) {
+    out.push_back(shape);
+    return;
+  }
+  if (shape.ShapeType() > TopAbs_SOLID) return;
+  for (TopoDS_Iterator it(shape); it.More(); it.Next()) placed_solids(it.Value(), out);
+}
+
+}  // namespace
+
+// Reads every MANIFOLD_SOLID_BREP of a STEP file, in metres, with the name written on it, in the file's order.
+// Flattened, an assembly's solid is read once for every place the assembly puts it, as Onshape's import of an
+// assembly into one Part Studio brings in its parts (a KiCad board's resistor, one solid used five times, is five
+// parts, each in its place). Otherwise each solid is read once, as its own product has it.
+std::unique_ptr<ShapeList> read_step(rust::Str path, bool flatten, rust::Vec<rust::String> &names) {
   ONE_STEP_AT_A_TIME;
   quiet();
   STEPControl_Reader reader;
@@ -1551,6 +1693,9 @@ std::unique_ptr<ShapeList> read_step(rust::Str path, rust::Vec<rust::String> &na
   // The system unit is in millimetres, and setting it only takes effect once a file is loaded.
   reader.SetSystemLengthUnit(1000.0);
   reader.TransferRoots();
+  std::vector<TopoDS_Shape> placed;
+  if (flatten)
+    for (int i = 1; i <= reader.NbShapes(); ++i) placed_solids(reader.Shape(i), placed);
   Handle(Transfer_TransientProcess) process = reader.WS()->TransferReader()->TransientProcess();
   Handle(Interface_InterfaceModel) model = reader.Model();
   auto out = std::make_unique<ShapeList>();
@@ -1559,8 +1704,20 @@ std::unique_ptr<ShapeList> read_step(rust::Str path, rust::Vec<rust::String> &na
     if (brep.IsNull()) continue;
     TopoDS_Shape shape = TransferBRep::ShapeResult(process, brep);
     if (shape.IsNull()) continue;
-    out->shapes.push_back(shape);
-    names.push_back(brep->Name().IsNull() ? "" : brep->Name()->ToCString());
+    const std::string name = brep->Name().IsNull() ? "" : brep->Name()->ToCString();
+    // Where the assembly puts this solid. One it puts nowhere is read as it is written.
+    std::vector<TopoDS_Shape> found;
+    for (const TopoDS_Shape &solid : placed)
+      if (solid.IsPartner(shape)) found.push_back(solid);
+    if (found.empty()) found.push_back(shape);
+    for (const TopoDS_Shape &solid : found) {
+      // A placed solid gets geometry of its own, so no two parts share faces.
+      TopoDS_Shape part = solid;
+      if (!solid.Location().IsIdentity() || found.size() > 1)
+        part = BRepBuilderAPI_Transform(solid.Located(TopLoc_Location()), solid.Location().Transformation(), Standard_True).Shape();
+      out->shapes.push_back(as_solid(without_unbounded_faces(part)));
+      names.push_back(name);
+    }
   }
   return out;
 }

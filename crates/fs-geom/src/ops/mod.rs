@@ -449,7 +449,11 @@ fn run_op(args: &[Value], name: &str, f: impl FnOnce(&mut Model, FeatureId, &Val
             let model = &mut state.model;
             model.sheet_metal_scope = sheet_metal;
             model.last_operation = Some(id.clone());
-            let result = f(model, id, &definition);
+            let result = if !MESH_OPERATIONS.contains(&name) && names_mesh(model, &definition) {
+                Err(regen_error("MESH_NOT_SUPPORTED"))
+            } else {
+                f(model, id, &definition)
+            };
             refresh_composites(model);
             if let Some(op_id) = &traced_id {
                 let kinds: Vec<String> = model.bodies.iter().map(|b| format!("{:?}", b.body_type)).collect();
@@ -463,6 +467,35 @@ fn run_op(args: &[Value], name: &str, f: impl FnOnce(&mut Model, FeatureId, &Val
         context.report_status(&args[1], "ERROR", status);
     }
     result
+}
+
+/// The operations a mesh body (an imported STL: triangles, no surfaces) can be given: those that only bring bodies
+/// in, move, copy, group, name or delete them. The rest work on surfaces, and OCCT crashes cutting a body without
+/// any, so they refuse a mesh. (Onshape cuts and joins meshes; that isn't modelled.)
+const MESH_OPERATIONS: &[&str] = &[
+    "opImportForeign",
+    "opMergeContexts",
+    "opTransform",
+    "opPattern",
+    "opDeleteBodies",
+    "opCreateCompositePart",
+    "opModifyCompositePart",
+    "opNameEntity",
+];
+
+/// Whether any query in an operation's definition finds something of a mesh body.
+fn names_mesh(model: &Model, definition: &Value) -> bool {
+    fn finds_mesh(model: &Model, value: &Value) -> bool {
+        if let Some(map) = value.as_map() {
+            if value.get("queryType").is_some() {
+                return query::evaluate(model, value)
+                    .is_ok_and(|found| found.iter().any(|r| model.bodies[r.body].shape.is_mesh()));
+            }
+            return map.values().any(|v| finds_mesh(model, v));
+        }
+        value.as_array().is_some_and(|items| items.iter().any(|v| finds_mesh(model, v)))
+    }
+    model.bodies.iter().any(|b| b.shape.is_mesh()) && finds_mesh(model, definition)
 }
 
 /// A composite part's shape is its bodies' shapes as they are now (an aligned section cuts them, batch 090 c010).
@@ -481,7 +514,7 @@ fn refresh_composites(model: &mut Model) {
 
 fn transform_bodies(model: &mut Model, id: FeatureId, definition: &Value) -> R<Value> {
     let transform = transform(field(definition, "transform"))?;
-    let bodies = owner_bodies(model, field(definition, "bodies"))?;
+    let bodies = composites_as_members(model, owner_bodies(model, field(definition, "bodies"))?);
     // Sheet metal parts move only with their model, which opTransform can't do (batch 012); the features move
     // their definition sheets themselves.
     if bodies.iter().any(|&b| !model.bodies[b].is_sheet_metal_definition() && sheet_metal::in_active_model(model, b)) {
@@ -510,6 +543,32 @@ fn transform_bodies(model: &mut Model, id: FeatureId, definition: &Value) -> R<V
         carry_frames(model, b, &body, &moved, &transform);
     }
     Ok(Value::UNDEFINED)
+}
+
+/// The bodies, with each composite part among them given as the bodies it holds, however deep. Moving a composite
+/// part moves those: the PAPR enclosure's V72 (asib/papr-enclosure-featurescript, generated/v72_enclosure.fs, UL05)
+/// shifts a board of 117 imported parts by transforming their closed composite, and Onshape's parts list has each
+/// of them shifted. The composite's own shape follows from theirs. One with no bodies left is moved as it is.
+fn composites_as_members(model: &Model, bodies: Vec<usize>) -> Vec<usize> {
+    let mut found = Vec::new();
+    let mut pending = bodies;
+    let mut seen = std::collections::HashSet::new();
+    while let Some(b) = pending.pop() {
+        if !seen.insert(b) {
+            continue;
+        }
+        let members: Vec<usize> = match &model.bodies[b].composite {
+            Some((members, _)) => model.composite_members(members).into_iter().filter(|&m| m != b).collect(),
+            None => Vec::new(),
+        };
+        if members.is_empty() {
+            found.push(b);
+        } else {
+            pending.extend(members);
+        }
+    }
+    found.sort_unstable();
+    found
 }
 
 /// After `t` moved (or copied) `source` to the body `target`, whose shape is `moved`: its faces' surfaces keep

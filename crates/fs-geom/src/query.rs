@@ -595,6 +595,10 @@ fn resolve(model: &Model, query: &Value) -> R<Vec<EntityRef>> {
                     .iter()
                     .copied()
                     .filter(|r| {
+                        // A mesh has no surfaces to measure to.
+                        if model.bodies[r.body].shape.is_mesh() {
+                            return false;
+                        }
                         let shape = model.shape(*r);
                         if near(shape) {
                             return true;

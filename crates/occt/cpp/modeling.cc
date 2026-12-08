@@ -270,7 +270,8 @@ std::unique_ptr<Operation> transform_op(const Shape &s, const Transform &t) {
   if (is_similarity(t)) {
     gp_Trsf trsf;
     trsf.SetValues(t.m[0], t.m[1], t.m[2], t.m[3], t.m[4], t.m[5], t.m[6], t.m[7], t.m[8], t.m[9], t.m[10], t.m[11]);
-    BRepBuilderAPI_Transform maker(s.shape, trsf, Standard_True);
+    // A mesh's triangles are copied along: they are all there is of it.
+    BRepBuilderAPI_Transform maker(s.shape, trsf, Standard_True, is_mesh(s.shape));
     check_done(maker, "transform");
     op->history = new BRepTools_History(arguments, maker);
     op->result = maker.Shape();
@@ -296,6 +297,7 @@ std::unique_ptr<Operation> transform_op(const Shape &s, const Transform &t) {
       for (int j = 0; j < 3; ++j) gtrsf.SetValue(i + 1, j + 1, t.m[i * 4 + j]);
       gtrsf.SetValue(i + 1, 4, t.m[i * 4 + 3]);
     }
+    if (is_mesh(s.shape)) throw std::runtime_error("a mesh can't be stretched");
     BRepBuilderAPI_GTransform maker(s.shape, gtrsf, Standard_True);
     check_done(maker, "transform");
     op->history = new BRepTools_History(arguments, maker);

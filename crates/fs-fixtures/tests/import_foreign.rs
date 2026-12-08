@@ -46,7 +46,7 @@ fn import(options: &str, export: &Path) -> (Vec<String>, Vec<String>) {
         (named(BodyType::Solid), named(BodyType::Composite))
     })
     .unwrap();
-    let theirs = occt::read_step(&export.to_string_lossy()).unwrap();
+    let theirs = occt::read_step(&export.to_string_lossy(), false).unwrap();
     let names = |parts: &[(String, occt::Shape)]| parts.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>();
     assert_eq!(names(&ours), names(&theirs), "the parts and their order");
     for ((name, our), (_, their)) in ours.iter().zip(&theirs) {
