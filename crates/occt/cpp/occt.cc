@@ -1698,9 +1698,10 @@ TopoDS_Shape with_collapsed_loops_as_rims(const TopoDS_Shape &solid) {
   return solid;
 }
 
-// A solid without the faces OCCT's reader left with no boundary, and without the shells that leaves empty. Such a
-// face would be its whole surface, and a plane's box has no end. (OCCT's healing strips the boundary from faces a
-// few micrometres across: the lettering on a relay in the PAPR enclosure's boards, eight of its 527 faces.)
+// A solid without the faces the reader left with no boundary, and without the shells that leaves empty. Such a
+// face would be its whole surface, and a plane's box has no end. (A file can lack the boundary: Onshape's export of
+// a relay on the PAPR enclosure's boards writes eight of its 527 faces, each a few micrometres across, with loops
+// whose edges are unset, `ORIENTED_EDGE('',*,*,$,.F.)`.)
 TopoDS_Shape without_unbounded_faces(const TopoDS_Shape &solid) {
   Handle(BRepTools_ReShape) reshape = new BRepTools_ReShape;
   bool found = false;
