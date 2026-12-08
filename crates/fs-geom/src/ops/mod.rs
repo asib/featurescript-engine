@@ -505,12 +505,12 @@ fn names_mesh(model: &Model, definition: &Value) -> bool {
 /// what the body became at the end of the list, which is the order queries find bodies in; Onshape's bodies keep
 /// their places. The PAPR enclosure's V72 (asib/papr-enclosure-featurescript, generated/v72_enclosure.fs) extrudes
 /// eight inserts at once, later moves four of them and then the other four, and names all eight by their order in
-/// `qCreatedBy` of the extrude: Onshape has them as extruded, where the last moved came last here. A body's
-/// transient id says when it was made, and what replaces a body keeps its id; the pieces of a body cut apart are
-/// new.
+/// `qCreatedBy` of the extrude: Onshape has them as extruded, where the last moved came last here. A body's place
+/// says when it was made, and what replaces a body keeps its place; the pieces of a body cut apart take new
+/// places, the first of them with the body's id.
 fn in_order_made(model: &mut Model) {
-    if !model.bodies.is_sorted_by_key(|b| b.tid) {
-        model.bodies.sort_by_key(|b| b.tid);
+    if !model.bodies.is_sorted_by_key(|b| b.placed) {
+        model.bodies.sort_by_key(|b| b.placed);
     }
 }
 
@@ -526,15 +526,32 @@ fn in_order_made(model: &mut Model) {
 /// of parts of its faces and of cuts (a middle, a corner); and each lot in the order their boxes start, by x, then
 /// y, then z. Which piece Onshape puts first follows from how its kernel hands down the body's faces, which isn't
 /// known; this rule gives the fourteen orders above.
-pub(crate) fn pieces_in_order(body: &crate::model::Body, pieces: Vec<Shape>) -> Vec<Shape> {
+pub(crate) fn pieces_in_order(body: &crate::model::Body, pieces: Vec<Shape>, images: &dyn Fn(&Shape) -> Vec<Shape>) -> Vec<Shape> {
     if pieces.len() < 2 {
         return pieces;
     }
+    // A face of the body is whole in a piece that has the face itself, or has the one face the operation made of
+    // it with all its area (an operation rerun at another scale hands back copies of the faces it left alone).
+    let whole_faces: Vec<(Shape, f64)> = body
+        .faces
+        .iter()
+        .filter_map(|f| {
+            let made = images(&f.shape);
+            match &made[..] {
+                [] => Some((f.shape.clone(), f64::NAN)),
+                [one] => {
+                    let (was, is) = (f.shape.area().ok()?, one.area().ok()?);
+                    ((was - is).abs() <= 1e-9 * was.abs()).then(|| (one.clone(), is))
+                }
+                _ => None,
+            }
+        })
+        .collect();
     let mut keyed: Vec<(bool, [f64; 3], Shape)> = pieces
         .into_iter()
         .map(|piece| {
             let faces = piece.sub_shapes(ShapeKind::Face);
-            let only_parts = !body.faces.iter().any(|f| faces.iter().any(|g| g.is_same(&f.shape)));
+            let only_parts = !whole_faces.iter().any(|(f, _)| faces.iter().any(|g| g.is_same(f)));
             let corner = piece.bounding_box(false).map_or([0.0; 3], |b| [b.min.x, b.min.y, b.min.z]);
             (only_parts, corner, piece)
         })
@@ -844,6 +861,12 @@ fn boolean(model: &mut Model, id: FeatureId, definition: &Value) -> R<Value> {
         v if v.is_undefined() => Vec::new(),
         v => owner_bodies(model, v)?,
     };
+    // A mesh can't be a tool, or be joined or intersected with the rest (an open one is a sheet, and OCCT crashes
+    // looking for where it meets another).
+    let is_mesh = |b: &usize| model.bodies[*b].shape.is_mesh();
+    if tools.iter().any(is_mesh) || (!per_target && targets.iter().any(is_mesh)) {
+        return Err(regen_error("MESH_NOT_SUPPORTED"));
+    }
     // Sheets intersected with each other make the curves where they meet.
     let all: Vec<usize> = targets.iter().chain(tools.iter()).copied().collect();
     if matches!(kind, BooleanKind::Intersection)
@@ -866,12 +889,7 @@ fn boolean(model: &mut Model, id: FeatureId, definition: &Value) -> R<Value> {
     // split where its bends go, to the rest of the plate this way (batch 013).
     let unify = values::opt_bool(definition, "eraseImprintedEdges")?.unwrap_or(true);
     let grouping = values::opt_bool(definition, "targetsAndToolsNeedGrouping")?.unwrap_or(false);
-    // A mesh among the targets of a cut is cut on its triangles; the other targets go to OCCT. A mesh can't be a
-    // tool, or be joined or intersected with the rest.
-    let is_mesh = |b: &usize| model.bodies[*b].shape.is_mesh();
-    if tools.iter().any(is_mesh) || (!per_target && targets.iter().any(is_mesh)) {
-        return Err(regen_error("MESH_NOT_SUPPORTED"));
-    }
+    // A mesh among the targets of a cut is cut on its triangles; the other targets go to OCCT.
     let (meshes, targets): (Vec<usize>, Vec<usize>) = targets.into_iter().partition(is_mesh);
     if meshes.is_empty() {
         boolean_bodies_with(model, id, kind, per_target, targets, tools, keep_tools, unify, grouping)?;
@@ -897,8 +915,8 @@ fn boolean(model: &mut Model, id: FeatureId, definition: &Value) -> R<Value> {
     Ok(Value::UNDEFINED)
 }
 
-/// What a cut leaves of each mesh body among its targets: the body's id and its new shape, with no faces when
-/// nothing is left. Onshape cuts a mesh as it cuts a solid: the PAPR enclosure
+/// What a cut leaves of each mesh body among its targets that it changes: the body's id and its new shape, with no
+/// faces when nothing is left. Onshape cuts a mesh as it cuts a solid: the PAPR enclosure
 /// (asib/papr-enclosure-featurescript) takes a section through its battery terminals by cutting every part there
 /// with a block, and its battery scan, a mesh of 208 056 triangles, comes out a solid of two faces, the scan below
 /// the block and the flat cut. The triangles are cut, not surfaces, so the tools must be blocks: convex, with
@@ -918,7 +936,10 @@ fn cut_meshes(model: &Model, kind: BooleanKind, meshes: &[usize], tools: &[usize
             shape = occt::mesh_cut(&shape, &model.bodies[tool].shape, keep_inside)
                 .map_err(|_| regen_error("MESH_NOT_SUPPORTED"))?;
         }
-        cut.push((model.bodies[mesh].tid, shape));
+        // A mesh no tool took anything from is left as it is, the body and its faces what they were.
+        if !shape.is_same(&model.bodies[mesh].shape) {
+            cut.push((model.bodies[mesh].tid, shape));
+        }
     }
     Ok(cut)
 }
@@ -1192,8 +1213,9 @@ fn boolean_bodies_with(
                 owner.unwrap_or(0)
             })
             .collect();
-        // An input left in one piece is still that body. One cut apart is gone, and its pieces are new bodies, in
-        // the order Onshape lists them ([`pieces_in_order`]).
+        // An input left in one piece is still that body, in its place. The pieces of one cut apart come after the
+        // bodies there are, in the order Onshape lists them ([`pieces_in_order`]); the first is still the body
+        // (in the composite parts it was in, with its mate connectors), the rest are new.
         let mut apart: Vec<Vec<Shape>> = vec![Vec::new(); input_bodies.len()];
         for (piece, owner) in pieces.into_iter().zip(owners) {
             apart[owner].push(piece);
@@ -1201,21 +1223,27 @@ fn boolean_bodies_with(
         for (owner, pieces) in apart.into_iter().enumerate() {
             let body = &input_bodies[owner];
             let whole = pieces.len() == 1;
-            for piece in pieces_in_order(body, pieces) {
-                results.push((piece, body.clone(), whole.then_some(body.tid), origins.clone()));
+            let images = |face: &Shape| op.modified(face);
+            for (n, piece) in pieces_in_order(body, pieces, &images).into_iter().enumerate() {
+                results.push((piece, body.clone(), (n == 0).then_some(body.tid), whole, origins.clone()));
             }
         }
     }
     model.remove_bodies(&consumed);
-    for (solid, body, tid, origins) in results {
+    let mut split_off: Vec<(crate::model::Tid, crate::model::Tid)> = Vec::new();
+    for (solid, body, tid, in_place, origins) in results {
         // A construction plane cut away by a subtraction stays construction (an extrude's cut, an aligned section's
         // cuts of default planes' copies: batches 092, 090); kept only where a tool is, by a subtraction of its
         // complement (a crop view, batches 092 c003, 037), or by another boolean, it's construction no longer. A
         // sketch's sheet stays a sketch's.
         let construction = body.construction && matches!(kind, BooleanKind::Subtraction);
-        let new = NewBody { body_type: BodyType::of(&solid), tid, construction, ..NewBody::replacing(&body, solid) };
+        let placed = in_place.then_some(body.placed);
+        let new = NewBody { body_type: BodyType::of(&solid), tid, placed, construction, ..NewBody::replacing(&body, solid) };
         model.add_body(new, &origins, &default, &|_| None);
         let b = model.bodies.len() - 1;
+        if tid.is_none() {
+            split_off.push((body.tid, model.bodies[b].tid));
+        }
         let updates: Vec<(usize, (Vec3, Vec3))> = model.bodies[b]
             .edges
             .iter()
@@ -1231,5 +1259,27 @@ fn boolean_bodies_with(
             });
         }
     }
+    join_composites(model, &split_off);
     Ok(())
+}
+
+/// The pieces split off bodies join the composite parts those bodies are in: `split_off` pairs each body's id with
+/// a new piece's. Onshape's composite part of a block and another, the block then cut in two, holds all three
+/// (asked in a FeatureScript evaluation, 2026-12-08).
+pub(crate) fn join_composites(model: &mut Model, split_off: &[(crate::model::Tid, crate::model::Tid)]) {
+    if split_off.is_empty() {
+        return;
+    }
+    for b in 0..model.bodies.len() {
+        let Some((members, closed)) = model.bodies[b].composite.clone() else { continue };
+        if !split_off.iter().any(|(body, _)| members.contains(body)) {
+            continue;
+        }
+        let mut joined = Vec::new();
+        for member in members.iter() {
+            joined.push(*member);
+            joined.extend(split_off.iter().filter(|(body, _)| body == member).map(|(_, piece)| *piece));
+        }
+        model.update_body(b, |composite| composite.composite = Some((joined.into(), closed)));
+    }
 }

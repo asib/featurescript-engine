@@ -106,21 +106,36 @@ pub fn split_part(model: &mut Model, id: FeatureId, definition: &Value) -> R<Val
             }
             kept.push((piece, back));
         }
-        // A body left in one piece is still that body; the pieces of one split are new bodies, in Onshape's order.
-        let whole = kept.len() == 1;
-        let ordered = super::pieces_in_order(&body, kept.iter().map(|(piece, _)| piece.clone()).collect());
-        for piece in ordered {
+        // A solid split in pieces is as one a boolean cut apart: the pieces come after the bodies there are, in
+        // Onshape's order, the first still the body. A solid left in one piece (the other side not kept) keeps
+        // its place, as a body a cut only trims does. Sheets and wires are taken face by face and edge by edge,
+        // as before: the first keeps the body's id and place.
+        let apart = kind == ShapeKind::Solid && kept.len() > 1;
+        let ordered = if apart {
+            let images = |face: &Shape| op.modified(face);
+            super::pieces_in_order(&body, kept.iter().map(|(piece, _)| piece.clone()).collect(), &images)
+        } else {
+            kept.iter().map(|(piece, _)| piece.clone()).collect()
+        };
+        for (n, piece) in ordered.into_iter().enumerate() {
             let back = kept.iter().find(|(other, _)| other.is_same(&piece)).and_then(|(_, back)| *back);
-            let tid = whole.then_some(body.tid);
-            results.push((NewBody { tid, ..NewBody::replacing(&body, piece) }, origins.clone(), back, cut_faces.clone()));
+            let tid = (n == 0).then_some(body.tid);
+            let placed = (!apart && n == 0).then_some(body.placed);
+            // A solid's piece split off is to join the composite parts the solid is in.
+            let of = (apart && n > 0).then_some(body.tid);
+            results.push((NewBody { tid, placed, ..NewBody::replacing(&body, piece) }, origins.clone(), back, cut_faces.clone(), of));
         }
     }
     let mut remove = targets.clone();
     remove.extend(delete_tools);
     model.remove_bodies(&remove);
     let mut sides = Vec::new();
-    for (new, origins, back, cut_faces) in results {
+    let mut split_off = Vec::new();
+    for (new, origins, back, cut_faces, of) in results {
         let b = model.add_body(new, &origins, &default, &|_| None);
+        if let Some(body) = of {
+            split_off.push((body, model.bodies[b].tid));
+        }
         if let Some(back) = back {
             sides.push((default.created_by.clone(), model.bodies[b].tid, back));
             for face in &model.bodies[b].faces {
@@ -131,6 +146,7 @@ pub fn split_part(model: &mut Model, id: FeatureId, definition: &Value) -> R<Val
         }
     }
     std::rc::Rc::make_mut(&mut model.splits).extend(sides);
+    super::join_composites(model, &split_off);
     Ok(Value::UNDEFINED)
 }
 
