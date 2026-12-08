@@ -1,6 +1,7 @@
 // Modelling operations beyond extrude and booleans: revolve, primitives, splitting and general transforms.
 
 #include "occt/cpp/occt.h"
+#include <mutex>
 
 #include <BRepGProp.hxx>
 #include <GeomAdaptor_Surface.hxx>
@@ -847,19 +848,23 @@ gp_Pnt off_surface(const Handle(Geom_Surface) &surface, const gp_Pnt &point, dou
 // other, and ends at the tip. It takes the old face's place, between the fillet's start edge
 // and two new edges along the faces, and the faces beside it are bounded by those. `fillet_faces` are the faces
 // the fillet made; `history` takes the changes. In the solid's own units, which must suit OCCT (millimetres).
-// The solid is returned as it was if no face needs it or the result isn't valid.
-TopoDS_Shape with_ball_tips(const TopoDS_Shape &solid, const TopTools_MapOfShape &fillet_faces, double radius,
+// The solid given is returned, untouched, if no face needs it or the result isn't valid.
+TopoDS_Shape with_ball_tips(const TopoDS_Shape &given, const TopTools_MapOfShape &fillet_faces, double radius,
                             Handle(BRepTools_History) &history) {
   const int sections = 32;
   // How far off the ball's surface a face's middle may be and be left alone.
   const double good = 1e-5 * radius;
+  // The work is on a copy: the healing below gives edges curves on the new faces, and the solid given, which may
+  // be shared, stays as it was whether or not the copy comes out valid.
+  BRepBuilderAPI_Copy copier(given, Standard_True);
+  const TopoDS_Shape solid = copier.Shape();
   TopTools_IndexedDataMapOfShapeListOfShape faces_of;
   TopExp::MapShapesAndAncestors(solid, TopAbs_EDGE, TopAbs_FACE, faces_of);
   Handle(BRepTools_ReShape) reshape = new BRepTools_ReShape;
   bool swapped = false;
   for (TopTools_MapIteratorOfMapOfShape each(fillet_faces); each.More(); each.Next()) {
     try {
-      const TopoDS_Face face = TopoDS::Face(each.Value());
+      const TopoDS_Face face = TopoDS::Face(copier.ModifiedShape(each.Value()));
       // A tip: a degenerate edge, with three real edges round the face.
       TopoDS_Edge tip_edge;
       std::vector<TopoDS_Edge> real;
@@ -998,19 +1003,20 @@ TopoDS_Shape with_ball_tips(const TopoDS_Shape &solid, const TopTools_MapOfShape
     } catch (const Standard_Failure &) {
     }
   }
-  if (!swapped) return solid;
+  if (!swapped) return given;
   try {
     // The healing gives the new edges their curves on the faces and the new face its edge at the tip.
     Handle(ShapeFix_Shape) fix = new ShapeFix_Shape(reshape->Apply(solid));
     fix->SetContext(new ShapeBuild_ReShape);
     fix->Perform();
     const TopoDS_Shape fixed = fix->Shape();
-    if (fixed.IsNull() || !BRepCheck_Analyzer(fixed).IsValid()) return solid;
+    if (fixed.IsNull() || !BRepCheck_Analyzer(fixed).IsValid()) return given;
+    history->Merge(new BRepTools_History(one(given), copier));
     history->Merge(reshape->History());
     history->Merge(fix->Context()->History());
     return fixed;
   } catch (const Standard_Failure &) {
-    return solid;
+    return given;
   }
 }
 
@@ -1020,6 +1026,12 @@ TopoDS_Shape with_ball_tips(const TopoDS_Shape &solid, const TopTools_MapOfShape
 // and the fillet has no width). Null if OCCT fails at that scale too.
 std::unique_ptr<Operation> fillet_in_millimetres(const TopoDS_Shape &solid, const TopTools_ListOfShape &edges,
                                                  double radius) {
+  // One at a time: two of these fillets running at once in one process fail now and then (two tests of one file,
+  // each filleting the anchor's shapes), which OCCT's fillet or the healing after it must share something for.
+#ifndef __EMSCRIPTEN__
+  static std::mutex one_at_a_time;
+  std::lock_guard<std::mutex> alone(one_at_a_time);
+#endif
   try {
     gp_Trsf up;
     up.SetScale(gp_Pnt(0, 0, 0), 1000.0);
@@ -1028,20 +1040,24 @@ std::unique_ptr<Operation> fillet_in_millimetres(const TopoDS_Shape &solid, cons
     for (const TopoDS_Shape &e : edges) maker.Add(radius * 1000.0, TopoDS::Edge(grow.ModifiedShape(e)));
     maker.Build();
     if (!maker.IsDone() || maker.Shape().IsNull()) return nullptr;
-    auto op = std::make_unique<Operation>();
-    op->history = new BRepTools_History(one(solid), grow);
-    op->history->Merge(new BRepTools_History(one(grow.Shape()), maker));
     // Where the fillet runs to a point, the face OCCT ends it with gives way to the rolling ball's.
     TopTools_MapOfShape fillet_faces;
     for (const TopoDS_Shape &e : edges)
       for (const TopoDS_Shape &made : maker.Generated(grow.ModifiedShape(e)))
         if (made.ShapeType() == TopAbs_FACE) fillet_faces.Add(made);
-    const TopoDS_Shape filleted = with_ball_tips(maker.Shape(), fillet_faces, radius * 1000.0, op->history);
-    BRepBuilderAPI_Transform shrink(filleted, up.Inverted(), Standard_True);
-    op->history->Merge(new BRepTools_History(one(filleted), shrink));
-    op->result = shrink.Shape();
-    if (!BRepCheck_Analyzer(op->result).IsValid()) return nullptr;
-    return op;
+    // Brought back to size, with the ball's tips if the result is valid with them, else as OCCT made it.
+    for (const bool tips : {true, false}) {
+      auto op = std::make_unique<Operation>();
+      op->history = new BRepTools_History(one(solid), grow);
+      op->history->Merge(new BRepTools_History(one(grow.Shape()), maker));
+      const TopoDS_Shape filleted = tips ? with_ball_tips(maker.Shape(), fillet_faces, radius * 1000.0, op->history) : maker.Shape();
+      BRepBuilderAPI_Transform shrink(filleted, up.Inverted(), Standard_True);
+      op->history->Merge(new BRepTools_History(one(filleted), shrink));
+      op->result = shrink.Shape();
+      if (BRepCheck_Analyzer(op->result).IsValid()) return op;
+      if (tips && filleted.IsSame(maker.Shape())) break;
+    }
+    return nullptr;
   } catch (const Standard_Failure &) {
     return nullptr;
   }
