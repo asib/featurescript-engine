@@ -275,5 +275,6 @@ std::unique_ptr<Shape> mesh_body(rust::Slice<const double> nodes, rust::Slice<co
                                  rust::Slice<const uint32_t> triangles, rust::Slice<const uint32_t> triangle_counts,
                                  bool closed);
 bool shape_is_mesh(const Shape &s);
+std::unique_ptr<Shape> mesh_cut(const Shape &mesh, const Shape &tool, bool keep_inside);
 
 }  // namespace occt

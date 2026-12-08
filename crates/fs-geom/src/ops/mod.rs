@@ -471,8 +471,9 @@ fn run_op(args: &[Value], name: &str, f: impl FnOnce(&mut Model, FeatureId, &Val
 }
 
 /// The operations a mesh body (an imported STL: triangles, no surfaces) can be given: those that only bring bodies
-/// in, move, copy, group, name or delete them. The rest work on surfaces, and OCCT crashes cutting a body without
-/// any, so they refuse a mesh. (Onshape cuts and joins meshes; that isn't modelled.)
+/// in, move, copy, group, name or delete them, and a boolean, which cuts a mesh with a block ([`cut_meshes`]) and
+/// refuses the rest itself. The others work on surfaces, and OCCT crashes cutting a body without any, so they
+/// refuse a mesh. (Onshape joins meshes too; that isn't modelled.)
 const MESH_OPERATIONS: &[&str] = &[
     "opImportForeign",
     "opMergeContexts",
@@ -482,6 +483,7 @@ const MESH_OPERATIONS: &[&str] = &[
     "opCreateCompositePart",
     "opModifyCompositePart",
     "opNameEntity",
+    "opBoolean",
 ];
 
 /// Whether any query in an operation's definition finds something of a mesh body.
@@ -832,8 +834,61 @@ fn boolean(model: &mut Model, id: FeatureId, definition: &Value) -> R<Value> {
     // split where its bends go, to the rest of the plate this way (batch 013).
     let unify = values::opt_bool(definition, "eraseImprintedEdges")?.unwrap_or(true);
     let grouping = values::opt_bool(definition, "targetsAndToolsNeedGrouping")?.unwrap_or(false);
-    boolean_bodies_with(model, id, kind, per_target, targets, tools, keep_tools, unify, grouping)?;
+    // A mesh among the targets of a cut is cut on its triangles; the other targets go to OCCT. A mesh can't be a
+    // tool, or be joined or intersected with the rest.
+    let is_mesh = |b: &usize| model.bodies[*b].shape.is_mesh();
+    if tools.iter().any(is_mesh) || (!per_target && targets.iter().any(is_mesh)) {
+        return Err(regen_error("MESH_NOT_SUPPORTED"));
+    }
+    let (meshes, targets): (Vec<usize>, Vec<usize>) = targets.into_iter().partition(is_mesh);
+    if meshes.is_empty() {
+        boolean_bodies_with(model, id, kind, per_target, targets, tools, keep_tools, unify, grouping)?;
+        return Ok(Value::UNDEFINED);
+    }
+    let cut = cut_meshes(model, kind, &meshes, &tools)?;
+    if !targets.is_empty() {
+        boolean_bodies_with(model, id.clone(), kind, per_target, targets, tools, keep_tools, unify, grouping)?;
+    } else if !keep_tools {
+        model.remove_bodies(&tools);
+    }
+    // The bodies have moved in the list; each mesh is found again by its id.
+    let info = Info::new(id);
+    for (tid, shape) in cut {
+        let Some(b) = model.bodies.iter().position(|body| body.tid == tid) else { continue };
+        let body = model.bodies[b].clone();
+        model.remove_bodies(&[b]);
+        if !shape.sub_shapes(ShapeKind::Face).is_empty() {
+            let new = NewBody { body_type: BodyType::of(&shape), ..NewBody::replacing(&body, shape) };
+            model.add_body(new, &Origins::default(), &info, &|_| None);
+        }
+    }
     Ok(Value::UNDEFINED)
+}
+
+/// What a cut leaves of each mesh body among its targets: the body's id and its new shape, with no faces when
+/// nothing is left. Onshape cuts a mesh as it cuts a solid: the PAPR enclosure
+/// (asib/papr-enclosure-featurescript) takes a section through its battery terminals by cutting every part there
+/// with a block, and its battery scan, a mesh of 208 056 triangles, comes out a solid of two faces, the scan below
+/// the block and the flat cut. The triangles are cut, not surfaces, so the tools must be blocks: convex, with
+/// flat faces. One tool can keep what lies inside it (`SUBTRACT_COMPLEMENT`); several take away each its own.
+fn cut_meshes(model: &Model, kind: BooleanKind, meshes: &[usize], tools: &[usize]) -> R<Vec<(crate::model::Tid, Shape)>> {
+    let keep_inside = kind == BooleanKind::Intersection;
+    if tools.is_empty() || (keep_inside && tools.len() > 1) {
+        return Err(regen_error("MESH_NOT_SUPPORTED"));
+    }
+    let mut cut = Vec::new();
+    for &mesh in meshes {
+        let mut shape = model.bodies[mesh].shape.clone();
+        for &tool in tools {
+            if shape.sub_shapes(ShapeKind::Face).is_empty() {
+                break;
+            }
+            shape = occt::mesh_cut(&shape, &model.bodies[tool].shape, keep_inside)
+                .map_err(|_| regen_error("MESH_NOT_SUPPORTED"))?;
+        }
+        cut.push((model.bodies[mesh].tid, shape));
+    }
+    Ok(cut)
 }
 
 /// A feature's union of new bodies with the bodies in its scope (std's `targetsAndToolsNeedGrouping`, as an extrude
