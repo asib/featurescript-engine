@@ -429,7 +429,8 @@ std::unique_ptr<Shape> mesh_cut(const Shape &mesh, const Shape &tool, bool keep_
   }
   // A tool that takes nothing from the mesh and cuts no face of it leaves the mesh as it was.
   if (!changed && caps.empty()) return wrap(mesh.shape);
-  // A cut of what is kept leaves its cap. Without anything kept, the cut has left nothing.
+  // A cut of what is kept leaves its cap; a tool inside the mesh's material leaves only caps, which make a void in
+  // the mesh, or, keeping the inside, the tool's own shape. Without anything kept, a cut outside has left nothing.
   bool any = false;
   for (const auto &of_face : kept) any = any || !of_face.empty();
   BRep_Builder builder;
@@ -437,7 +438,7 @@ std::unique_ptr<Shape> mesh_cut(const Shape &mesh, const Shape &tool, bool keep_
   builder.MakeShell(shell);
   for (const auto &of_face : kept)
     for (const auto &piece : pieces_of(of_face, cutting.points.size())) builder.Add(shell, mesh_face(cutting.points, piece));
-  if (any)
+  if (any || keep_inside)
     for (const auto &piece : caps) builder.Add(shell, mesh_face(cutting.points, piece));
   if (!closed || !TopExp_Explorer(shell, TopAbs_FACE).More()) return wrap(shell);
   shell.Closed(Standard_True);

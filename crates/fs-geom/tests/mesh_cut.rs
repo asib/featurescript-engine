@@ -238,6 +238,20 @@ fn a_mesh_cut_once_is_cut_again() {
 }
 
 #[test]
+fn a_tool_inside_a_mesh_s_material_leaves_a_void_or_itself() {
+    // A block wholly inside the mesh, 6 x 10 x 10: cut out, the mesh has a void, the block's six sides facing in;
+    // kept, the block itself is left.
+    assert_eq!(
+        run("cut_void", "cut(MESH, [2, 2, 2], [8, 12, 12], false)".into(), plain()),
+        "[ 1 , 7 , 0 , 0 , 0 , 10 , 20 , 30 , 5400 , 1 ]"
+    );
+    assert_eq!(
+        run("cut_core", "cut(MESH, [2, 2, 2], [8, 12, 12], true)".into(), plain()),
+        "[ 1 , 6 , 2 , 2 , 2 , 8 , 12 , 12 , 600 , 1 ]"
+    );
+}
+
+#[test]
 fn a_tool_clear_of_a_mesh_leaves_it_or_takes_it_all() {
     // A tool that doesn't reach the mesh leaves it whole, with its one face.
     assert_eq!(
