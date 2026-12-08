@@ -82,6 +82,10 @@
 #include <TopoDS_Iterator.hxx>
 #include <TopoDS_Wire.hxx>
 #include <ShapeFix_Solid.hxx>
+#include <ShapeFix_Shape.hxx>
+#include <ShapeAnalysis_Surface.hxx>
+#include <Geom_Surface.hxx>
+#include <Precision.hxx>
 #include <BRepBuilderAPI_Sewing.hxx>
 #include <ShapeAnalysis_FreeBounds.hxx>
 #include <Standard_Failure.hxx>
@@ -1633,6 +1637,67 @@ bool shape_is_mesh(const Shape &s) { return is_mesh(s.shape); }
 
 namespace {
 
+// A closed edge whose curve OCCT can't work with: a periodic B-spline with too few poles for its degree. OCCT's
+// reader makes one of a loop that has collapsed onto a line, written as a closed B-spline whose poles go to and fro
+// between two points; boxing one throws, and so does OCCT's healing of the solid it is in.
+bool collapsed_loop(const TopoDS_Edge &edge) {
+  double first, last;
+  Handle(Geom_BSplineCurve) curve = Handle(Geom_BSplineCurve)::DownCast(BRep_Tool::Curve(edge, first, last));
+  return !curve.IsNull() && curve->IsPeriodic() && curve->NbPoles() <= curve->Degree();
+}
+
+// A solid whose collapsed loops are the rims they stand for. Such a loop lies on the rim of a closed surface: each
+// rivet of a tact switch on one of the PAPR enclosure's boards is a dome, a surface round the rivet's axis that
+// stops 1 µm short of it, and a flat face that closes the tip, the loop between them written as a line 2 µm long
+// run both ways. Onshape has all of the switch's 47 faces. The loop is replaced by the surface's own rim, a curve
+// of constant parameter through the loop's start, when that rim lies as near the start as the loop does. OCCT's
+// healing, which the loop stopped, is then run: it gives the solid's round faces their seams. A solid that doesn't
+// come out valid is left as it was read.
+TopoDS_Shape with_collapsed_loops_as_rims(const TopoDS_Shape &solid) {
+  TopTools_IndexedDataMapOfShapeListOfShape faces_of;
+  TopExp::MapShapesAndAncestors(solid, TopAbs_EDGE, TopAbs_FACE, faces_of);
+  Handle(BRepTools_ReShape) reshape = new BRepTools_ReShape;
+  bool found = false;
+  try {
+    for (int i = 1; i <= faces_of.Extent(); ++i) {
+      const TopoDS_Edge edge = TopoDS::Edge(faces_of.FindKey(i));
+      if (!collapsed_loop(edge)) continue;
+      double first, last;
+      const Handle(Geom_Curve) curve = BRep_Tool::Curve(edge, first, last);
+      const gp_Pnt start = curve->Value(first);
+      const int samples = 16;
+      double extent = 0;
+      for (int k = 1; k <= samples; ++k)
+        extent = std::max(extent, start.Distance(curve->Value(first + (last - first) * k / samples)));
+      for (TopTools_ListIteratorOfListOfShape face(faces_of(i)); face.More(); face.Next()) {
+        const Handle(Geom_Surface) surface = BRep_Tool::Surface(TopoDS::Face(face.Value()));
+        if (surface.IsNull()) continue;
+        const gp_Pnt2d at = ShapeAnalysis_Surface(surface).ValueOfUV(start, Precision::Confusion());
+        Handle(Geom_Curve) rim;
+        if (surface->IsUClosed()) rim = surface->VIso(at.Y());
+        else if (surface->IsVClosed()) rim = surface->UIso(at.X());
+        if (rim.IsNull()) continue;
+        const double from = rim->FirstParameter(), to = rim->LastParameter();
+        double far = 0;
+        for (int k = 0; k <= samples; ++k) far = std::max(far, start.Distance(rim->Value(from + (to - from) * k / samples)));
+        if (far > 2 * extent + Precision::Confusion()) continue;
+        BRepBuilderAPI_MakeEdge made(rim);
+        if (!made.IsDone()) continue;
+        reshape->Replace(edge, made.Edge().Oriented(edge.Orientation()));
+        found = true;
+        break;
+      }
+    }
+    if (!found) return solid;
+    Handle(ShapeFix_Shape) fix = new ShapeFix_Shape(reshape->Apply(solid));
+    fix->Perform();
+    const TopoDS_Shape fixed = fix->Shape();
+    if (BRepCheck_Analyzer(fixed).IsValid()) return fixed;
+  } catch (const Standard_Failure &) {
+  }
+  return solid;
+}
+
 // A solid without the faces OCCT's reader left with no boundary, and without the shells that leaves empty. Such a
 // face would be its whole surface, and a plane's box has no end. (OCCT's healing strips the boundary from faces a
 // few micrometres across: the lettering on a relay in the PAPR enclosure's boards, eight of its 527 faces.)
@@ -1656,8 +1721,8 @@ TopoDS_Shape without_unbounded_faces(const TopoDS_Shape &solid) {
 
 // What the reader made of a MANIFOLD_SOLID_BREP, as a solid. When OCCT can't read some of its faces it hands back
 // the rest as a shell; the part is still the solid its file says it is. Each hole the lost faces leave is capped
-// flat where its rim lies in a plane, which closes the shell (a tact switch on one of the PAPR enclosure's boards
-// loses its four domed rivets, 0.8 mm³ of its 109.7). A shell that still isn't closed is the solid's as it is.
+// flat where its rim lies in a plane, which closes the shell. A shell that still isn't closed is the solid's as it
+// is.
 TopoDS_Shape as_solid(const TopoDS_Shape &shape) {
   if (TopExp_Explorer(shape, TopAbs_SOLID).More()) return shape;
   if (!TopExp_Explorer(shape, TopAbs_SHELL).More()) return shape;
@@ -1682,6 +1747,11 @@ TopoDS_Shape as_solid(const TopoDS_Shape &shape) {
   builder.MakeSolid(solid);
   for (TopExp_Explorer shell(shape, TopAbs_SHELL); shell.More(); shell.Next()) builder.Add(solid, shell.Current());
   return solid;
+}
+
+// What the reader made of a MANIFOLD_SOLID_BREP, made good where OCCT read it badly.
+TopoDS_Shape as_read(const TopoDS_Shape &shape) {
+  return as_solid(without_unbounded_faces(with_collapsed_loops_as_rims(shape)));
 }
 
 // A solid where a file's assembly puts it, with the name of the product it is written in and how deep in the
@@ -1757,7 +1827,7 @@ std::unique_ptr<ShapeList> read_step(rust::Str path, bool flatten, rust::Vec<rus
     reader.SetSystemLengthUnit(1000.0);
     reader.TransferRoots();
     for (const auto &[shape, name] : solids(reader)) {
-      out->shapes.push_back(as_solid(without_unbounded_faces(shape)));
+      out->shapes.push_back(as_read(shape));
       names.push_back(name);
     }
     return out;
@@ -1789,11 +1859,11 @@ std::unique_ptr<ShapeList> read_step(rust::Str path, bool flatten, rust::Vec<rus
         part = BRepBuilderAPI_Transform(part.Located(TopLoc_Location()), part.Location().Transformation(), Standard_True).Shape();
       else if (repeat > 0)
         part = BRepBuilderAPI_Copy(part, Standard_True).Shape();
-      out->shapes.push_back(as_solid(without_unbounded_faces(part)));
+      out->shapes.push_back(as_read(part));
       names.push_back(part_name(name, at, repeat++));
     }
     if (repeat == 0) {
-      out->shapes.push_back(as_solid(without_unbounded_faces(shape)));
+      out->shapes.push_back(as_read(shape));
       names.push_back(name);
     }
   }
