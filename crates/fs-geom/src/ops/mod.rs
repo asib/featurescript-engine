@@ -866,8 +866,8 @@ fn boolean(model: &mut Model, id: FeatureId, definition: &Value) -> R<Value> {
     Ok(Value::UNDEFINED)
 }
 
-/// What a cut leaves of each mesh body among its targets: the body's id and its new shape, with no faces when
-/// nothing is left. Onshape cuts a mesh as it cuts a solid: the PAPR enclosure
+/// What a cut leaves of each mesh body among its targets that it changes: the body's id and its new shape, with no
+/// faces when nothing is left. Onshape cuts a mesh as it cuts a solid: the PAPR enclosure
 /// (asib/papr-enclosure-featurescript) takes a section through its battery terminals by cutting every part there
 /// with a block, and its battery scan, a mesh of 208 056 triangles, comes out a solid of two faces, the scan below
 /// the block and the flat cut. The triangles are cut, not surfaces, so the tools must be blocks: convex, with
@@ -887,7 +887,10 @@ fn cut_meshes(model: &Model, kind: BooleanKind, meshes: &[usize], tools: &[usize
             shape = occt::mesh_cut(&shape, &model.bodies[tool].shape, keep_inside)
                 .map_err(|_| regen_error("MESH_NOT_SUPPORTED"))?;
         }
-        cut.push((model.bodies[mesh].tid, shape));
+        // A mesh no tool took anything from is left as it is, the body and its faces what they were.
+        if !shape.is_same(&model.bodies[mesh].shape) {
+            cut.push((model.bodies[mesh].tid, shape));
+        }
     }
     Ok(cut)
 }

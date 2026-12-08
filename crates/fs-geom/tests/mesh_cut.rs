@@ -68,6 +68,26 @@ export function splitTool(element is string) returns array
     return [sides, measured(context, mesh)];
 }
 
+// The mesh cut off at z 12.5, then cut again: by a block across x 5, and by a block that reaches nothing. After
+// each: the mesh measured, and how many faces the cut made.
+export function twice(element is string) returns array
+{
+    var context = newContextWithDefaults(millimeter);
+    opImportForeign(context, makeId("import"), { "blobData" : { "elementId" : element } });
+    const mesh = qCreatedBy(makeId("import"), EntityType.BODY);
+    var found = [];
+    var k = 0;
+    for (var corners in [[vector(-50, -50, 12.5), vector(50, 50, 50)], [vector(5, -50, -50), vector(50, 50, 50)], [vector(40, 40, 40), vector(50, 50, 50)]])
+    {
+        fCuboid(context, makeId("tool" ~ k), { "corner1" : corners[0] * millimeter, "corner2" : corners[1] * millimeter });
+        opBoolean(context, makeId("cut" ~ k), { "tools" : qCreatedBy(makeId("tool" ~ k), EntityType.BODY), "targets" : mesh, "operationType" : BooleanOperationType.SUBTRACTION });
+        found = append(found, measured(context, mesh));
+        found = append(found, size(evaluateQuery(context, qCreatedBy(makeId("cut" ~ k), EntityType.FACE))));
+        k += 1;
+    }
+    return found;
+}
+
 // The mesh cut by a cylinder along z, and by a block while a solid block is cut by the same tool, which is kept.
 export function others(element is string) returns array
 {
@@ -202,6 +222,19 @@ fn a_cut_through_a_hollow_mesh_leaves_a_ring() {
 fn a_tool_s_faces_in_one_plane_cut_once() {
     // The tool's ten faces make six sides; the cut at z 12.5 is capped once, not once for each face there.
     assert_eq!(run("cut_split_tool", "splitTool(MESH)".into(), plain()), "[ 10 , [ 1 , 2 , 0 , 0 , 0 , 10 , 20 , 12.5 , 2500 ] ]");
+}
+
+#[test]
+fn a_mesh_cut_once_is_cut_again() {
+    // Off at z 12.5: the mesh and the flat cut, both made by the cut. Then across x 5: the first cut's face stays
+    // a face, half of it, beside the mesh's and the new cut's, 5 x 20 x 12.5. Then a tool that reaches nothing: the
+    // body as it was, and no face made. (The flat cut shares its corners with the mesh round it: without that the
+    // second cut found the body open and was refused.)
+    assert_eq!(
+        run("cut_twice", "twice(MESH)".into(), plain()),
+        "[ [ 1 , 2 , 0 , 0 , 0 , 10 , 20 , 12.5 , 2500 ] , 2 , [ 1 , 3 , 0 , 0 , 0 , 5 , 20 , 12.5 , 1250 ] , 3 , \
+         [ 1 , 3 , 0 , 0 , 0 , 5 , 20 , 12.5 , 1250 ] , 0 ]"
+    );
 }
 
 #[test]
