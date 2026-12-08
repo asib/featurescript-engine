@@ -172,7 +172,7 @@ std::unique_ptr<Operation> variable_fillet_op(const Shape &solid, const ShapeLis
                                               rust::Slice<const double> r0, rust::Slice<const double> r1, bool smooth);
 std::unique_ptr<Operation> sampled_fillet_op(const Shape &solid, const ShapeList &edges, rust::Slice<const Vec3> p0,
                                              rust::Slice<const double> radii, size_t count);
-std::unique_ptr<Operation> fillet_op(const Shape &solid, const ShapeList &edges, double radius);
+std::unique_ptr<Operation> fillet_op(const Shape &solid, const ShapeList &edges, double radius, bool carry_on);
 std::unique_ptr<Operation> chamfer_by_ball_op(const Shape &solid, const ShapeList &edges, double width);
 std::unique_ptr<Operation> chamfer_by_offsets_op(const Shape &solid, const ShapeList &edges, const ShapeList &firsts,
                                                  double off1, double off2);
@@ -181,7 +181,7 @@ std::unique_ptr<Operation> section_blend_op(const Shape &solid, const ShapeList 
                                             rust::Slice<const double> coefficients, rust::Slice<const double> weights,
                                             rust::Slice<const double> knots, int32_t degree, bool swap_concave);
 std::unique_ptr<Operation> chamfer_op(const Shape &solid, const ShapeList &edges, const ShapeList &faces,
-                                      int32_t kind, double d1, double d2);
+                                      int32_t kind, double d1, double d2, bool carry_on);
 std::unique_ptr<Operation> shell_op(const Shape &solid, const ShapeList &faces, double thickness);
 std::unique_ptr<Shape> offset_shape(const Shape &s, double distance);
 std::unique_ptr<Operation> draft_angles_op(const Shape &solid, const ShapeList &faces, Vec3 pull,

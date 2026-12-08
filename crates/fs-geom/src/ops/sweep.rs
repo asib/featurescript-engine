@@ -2445,6 +2445,14 @@ pub fn loft(model: &mut Model, id: FeatureId, definition: &Value) -> R<Value> {
             }
         }
     }
+    // Two circles off each other's axes are joined from the first's start to the second's point nearest it.
+    if ends.iter().all(Option::is_none) && !has_guides {
+        if let Some(started) = offset_circles_started(&wires)? {
+            let op = occt::loft_as_given(&started, solid).map_err(|_| regen_error("LOFT_FAILED"))?;
+            add_lofted(model, &id, &op, solid, &wires)?;
+            return Ok(Value::UNDEFINED);
+        }
+    }
     match_circles_to_corners(&mut wires)?;
     // Through more than two profiles, or with conditions at the ends, the engine builds the sides across the
     // profiles itself (natural cubic splines at chord-length parameters, as Onshape's).
@@ -2523,6 +2531,52 @@ pub fn loft(model: &mut Model, id: FeatureId, definition: &Value) -> R<Value> {
     let shape = if solid { op.shape() } else { open_loft_facing(op.shape(), open_start, &wires[1]) };
     add_lofted_shape(model, &id, &shape, &op.first(), &op.last(), solid, &wires)?;
     Ok(Value::UNDEFINED)
+}
+
+/// Two whole circles in parallel planes, off each other's axes, each begun where Onshape's loft joins them. Onshape
+/// joins the first circle's start to the second circle's point nearest that start, and carries on round both at
+/// the same angle, so the loft is twisted wherever that point isn't at the start's own angle. A circle starts where
+/// an extruded cylinder's x would point about the circle's normal ([`super::frames::world_y_cross`]): the circles
+/// in Onshape's STEP exports of the V72 enclosure start so on all three default planes. Its outlet duct's two
+/// transition lofts, each from a circle to a larger one 3.9 mm off its axis, are twisted 15.95° and 24.78° in that
+/// export, as this makes them; joined at equal angles they were oblique cones, 43.8 mm³ less of duct between them.
+/// `None` for other profiles, and for circles about one axis, which any start joins the same way.
+fn offset_circles_started(wires: &[Shape]) -> R<Option<Vec<Shape>>> {
+    use values::{add, cross, dot, norm, normalize, scale, sub};
+    let [first, second] = wires else { return Ok(None) };
+    let mut circles = Vec::new();
+    for wire in [first, second] {
+        let edges = wire.sub_shapes(ShapeKind::Edge);
+        let [edge] = &edges[..] else { return Ok(None) };
+        if edge.curve_type().ok() != Some(occt::CurveType::Circle) {
+            return Ok(None);
+        }
+        // A whole circle: it ends where it starts.
+        let ends = [0.0, 1.0].map(|t| edge.edge_tangent(t, false).map(|a| a.origin));
+        let [Ok(a), Ok(b)] = ends else { return Ok(None) };
+        if norm(sub(a, b)) > 1e-9 {
+            return Ok(None);
+        }
+        circles.push(edge.curve_definition().map_err(occt_error)?);
+    }
+    let normal = circles[0].frame.normal;
+    let between = sub(circles[1].frame.origin, circles[0].frame.origin);
+    let off_axis = sub(between, scale(normal, dot(between, normal)));
+    if norm(cross(normal, circles[1].frame.normal)) > 1e-9 || norm(off_axis) < 1e-9 {
+        return Ok(None);
+    }
+    let Some(start) = super::frames::world_y_cross(normal) else { return Ok(None) };
+    let from = add(circles[0].frame.origin, scale(start, circles[0].radius1));
+    // The second circle's point nearest the first's start: the way to the start from its centre, in its plane.
+    let to = sub(from, circles[1].frame.origin);
+    let Some(nearest) = normalize(sub(to, scale(normal, dot(to, normal)))) else { return Ok(None) };
+    let mut started = Vec::new();
+    for (circle, x) in [(&circles[0], start), (&circles[1], nearest)] {
+        let frame = occt::Frame { origin: circle.frame.origin, normal, x };
+        let edge = occt::circle_edge(frame, circle.radius1).map_err(occt_error)?;
+        started.push(occt::ordered_wire(&[edge]).map_err(occt_error)?);
+    }
+    Ok(Some(started))
 }
 
 /// Onshape's sheet lofted from an open profile faces along the profile (as its edge runs) crossed with the way to the

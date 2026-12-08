@@ -31,6 +31,9 @@ pub fn register(m: &mut GeomBuiltins) {
 
 /// How close (metres) an entity must come to a point to contain it.
 const CONTAINS_TOLERANCE: f64 = 1e-8;
+/// How far apart Onshape's kernel and OCCT may trace the same curve where curved faces cross: a micrometre, ten times
+/// the precision OCCT works to in the engine's metres.
+const KERNEL_TOLERANCE: f64 = 1e-6;
 
 pub fn tid_string(tid: Tid) -> String {
     format!("T{tid}")
@@ -96,6 +99,62 @@ fn disambiguate(model: &Model, query: &Value, found: Vec<EntityRef>) -> R<Vec<En
     let Some(data) = field(query, "disambiguationData").as_array() else { return Ok(found) };
     let mut found = found;
     for entry in data.iter() {
+        // A swept body by the profile edges it was swept from: of several bodies, those made from one of the
+        // edges. Bodies swept from regions that don't touch each other are separate; those from touching regions
+        // are one.
+        if field(entry, "disambiguationType").as_str() == Some("ORIGINAL_DEPENDENCY")
+            && found.len() > 1
+            && found.iter().all(|r| r.kind == EntityType::Body)
+        {
+            let mut originals = Vec::new();
+            for q in field(entry, "originals").as_array().map(|a| a.to_vec()).unwrap_or_default() {
+                originals.extend(evaluate(model, &q)?);
+            }
+            // By descent, wherever the bodies have been moved since: a profile's edges are its sketch's regions',
+            // which lie on the sketch's curves the data names.
+            let mut sources: BTreeSet<crate::model::Tid> = originals.iter().map(|&o| model.tid(o)).collect();
+            let mut sketches: Vec<Vec<std::rc::Rc<str>>> = Vec::new();
+            for &o in &originals {
+                let mut sketch = model.info(o).created_by.to_vec();
+                if sketch.last().is_some_and(|last| matches!(&**last, "wireOp" | "imprint")) {
+                    sketch.pop();
+                }
+                if !sketches.contains(&sketch) {
+                    sketches.push(sketch);
+                }
+            }
+            for sketch in &sketches {
+                sources.extend(imprints_of(model, sketch, &originals).into_iter().map(|r| model.tid(r)));
+            }
+            let descended: Vec<EntityRef> = found
+                .iter()
+                .copied()
+                .filter(|r| {
+                    let body = &model.bodies[r.body];
+                    [EntityType::Face, EntityType::Edge, EntityType::Vertex].iter().any(|&kind| {
+                        body.entities(kind).iter().any(|e| e.ancestry.all.iter().any(|t| sources.contains(t)))
+                    })
+                })
+                .collect();
+            if !descended.is_empty() {
+                found = descended;
+                continue;
+            }
+            // Bodies that don't say what they were made from: those the edges touch.
+            let touching: Vec<EntityRef> = found
+                .iter()
+                .copied()
+                .filter(|&body| {
+                    originals.iter().any(|&o| {
+                        model.shape(body).distance(model.shape(o)).is_ok_and(|d| d.distance <= CONTAINS_TOLERANCE)
+                    })
+                })
+                .collect();
+            if !touching.is_empty() {
+                found = touching;
+            }
+            continue;
+        }
         if field(entry, "disambiguationType").as_str() != Some("TOPOLOGY") {
             continue;
         }
@@ -209,8 +268,9 @@ fn resolve(model: &Model, query: &Value) -> R<Vec<EntityRef>> {
         "UNION" => {
             let subqueries = field(query, "subqueries").as_array().ok_or_else(|| error("qUnion: expected an array"))?;
             let mut out = Vec::new();
+            // Each with its own disambiguation data: std's features wrap a compressed query in a qUnion.
             for q in subqueries.iter() {
-                out.extend(resolve(model, q)?);
+                out.extend(evaluate(model, q)?);
             }
             out
         }
@@ -219,7 +279,7 @@ fn resolve(model: &Model, query: &Value) -> R<Vec<EntityRef>> {
                 field(query, "subqueries").as_array().ok_or_else(|| error("qIntersection: expected an array"))?;
             let mut out: Option<Vec<EntityRef>> = None;
             for q in subqueries.iter() {
-                let found: BTreeSet<EntityRef> = resolve(model, q)?.into_iter().collect();
+                let found: BTreeSet<EntityRef> = evaluate(model, q)?.into_iter().collect();
                 out = Some(match out {
                     None => found.into_iter().collect(),
                     Some(previous) => previous.into_iter().filter(|r| found.contains(r)).collect(),
@@ -494,7 +554,7 @@ fn resolve(model: &Model, query: &Value) -> R<Vec<EntityRef>> {
         "ATTRIBUTE_FILTER" => {
             let found = match field(query, "subquery") {
                 v if v.is_undefined() => model.everything(None),
-                v => resolve(model, v)?,
+                v => evaluate(model, v)?,
             };
             crate::attributes::filter(model, found, &crate::attributes::Wanted::of(query))
         }
@@ -504,7 +564,7 @@ fn resolve(model: &Model, query: &Value) -> R<Vec<EntityRef>> {
             let name = field(query, "name").as_str();
             let identity = match field(query, "identity") {
                 v if v.is_undefined() => None,
-                v => Some(resolve(model, v)?.first().map(|r| model.tid(*r))),
+                v => Some(evaluate(model, v)?.first().map(|r| model.tid(*r))),
             };
             let kind = if kind == "OP_HOLE_FACE" { EntityType::Face } else { EntityType::Edge };
             model
@@ -525,24 +585,44 @@ fn resolve(model: &Model, query: &Value) -> R<Vec<EntityRef>> {
         "CONTAINS_POINT" => {
             let point = values::vec3(field(query, "point"), "qContainsPoint point")?;
             let vertex = occt::vertex(point).map_err(crate::occt_error)?;
-            let near = |shape: &occt::Shape| shape.distance(&vertex).is_ok_and(|d| d.distance <= CONTAINS_TOLERANCE);
             // A closed edge OCCT split at a seam vertex is shown as its first piece: the point may be on another
             // (where two balls meet, batch 127 c007).
             let mut pieces: std::collections::HashMap<usize, Vec<(occt::Shape, occt::Shape)>> = Default::default();
-            sub(model, query, "subquery")?
-                .into_iter()
-                .filter(|r| {
-                    let shape = model.shape(*r);
-                    if near(shape) {
-                        return true;
-                    }
-                    if r.kind != EntityType::Edge {
-                        return false;
-                    }
-                    let hidden = pieces.entry(r.body).or_insert_with(|| model.bodies[r.body].shape.hidden_edge_pieces());
-                    hidden.iter().any(|(shown, piece)| shown.is_same(shape) && near(piece))
-                })
-                .collect()
+            let candidates = sub(model, query, "subquery")?;
+            let mut within = |tolerance: f64| -> Vec<EntityRef> {
+                let near = |shape: &occt::Shape| shape.distance(&vertex).is_ok_and(|d| d.distance <= tolerance);
+                candidates
+                    .iter()
+                    .copied()
+                    .filter(|r| {
+                        let shape = model.shape(*r);
+                        if near(shape) {
+                            return true;
+                        }
+                        // A solid body contains the points inside it, which its distance to them doesn't show.
+                        if r.kind == EntityType::Body
+                            && model.bodies[r.body].body_type == crate::model::BodyType::Solid
+                            && shape.contains_point(point).unwrap_or(false)
+                        {
+                            return true;
+                        }
+                        if r.kind != EntityType::Edge {
+                            return false;
+                        }
+                        let hidden =
+                            pieces.entry(r.body).or_insert_with(|| model.bodies[r.body].shape.hidden_edge_pieces());
+                        hidden.iter().any(|(shown, piece)| shown.is_same(shape) && near(piece))
+                    })
+                    .collect()
+            };
+            // Nothing that near: what lies within what the two kernels can differ by. A point Onshape took from one
+            // of its own edges is on that edge to its last digit, but an edge where curved faces cross is traced
+            // by each kernel to its own precision: the 22 edges the BT30 socket of the V72 enclosure chamfers are
+            // named by such points, and OCCT's run up to 0.2 µm from four of them.
+            match within(CONTAINS_TOLERANCE) {
+                found if found.is_empty() => within(KERNEL_TOLERANCE),
+                found => found,
+            }
         }
         // A sketch entity's edges, vertices or bodies. The operation id is the sketch's id, perhaps with "wireOp"
         // (its edges) appended.
@@ -686,6 +766,63 @@ fn resolve(model: &Model, query: &Value) -> R<Vec<EntityRef>> {
                     info.is_created_by(&feature) && info.cap.is_none()
                 })
                 .collect()
+        }
+        // The bodies an extrude, revolve or sweep made, as a compressed query names them (a merge scope picking a
+        // body an earlier extrude made): the operation's id is its feature's with the kernel operation's name added
+        // (`F….opExtrude`), so a feature's own bodies answer it. Its ORIGINAL_DEPENDENCY data, the profile edges the
+        // body was swept from, narrows several bodies to those made from the edges (`disambiguate`).
+        "SWEPT_BODY" => {
+            let operation = operation_id(query, "swept body query")?;
+            let made = |feature: &[std::rc::Rc<str>]| -> Vec<EntityRef> {
+                visible(model, model.everything(Some(EntityType::Body)))
+                    .into_iter()
+                    .filter(|r| model.info(*r).is_created_by(feature))
+                    .collect()
+            };
+            match made(&operation) {
+                found if !found.is_empty() || operation.len() < 2 => found,
+                _ => made(&operation[..operation.len() - 1]),
+            }
+        }
+        // A copy a pattern made, as a compressed query names it: what instance `instanceName` of the pattern made.
+        // std's instantiator copies each derived part into the Part Studio with a pattern, then deletes the part
+        // it copied. The operation's id is the pattern's with the kernel operation's name added (`F….opPattern`). A
+        // part of the id that a feature made unstable (`unstableIdComponent`, `*` and a name) is written `*` alone
+        // and stands for any such part. Of several copies, those made from what `derivedFrom` names are kept, where
+        // that is still in the model: nothing records what a deleted body was.
+        "COPY" => {
+            let mut instance = operation_id(query, "copy query")?;
+            if instance.last().is_some_and(|last| &**last == "opPattern") {
+                instance.pop();
+            }
+            if let Some(name) = field(query, "instanceName").as_str() {
+                instance.push(name.into());
+            }
+            let made = |id: &[std::rc::Rc<str>]| {
+                let same = |want: &std::rc::Rc<str>, have: &std::rc::Rc<str>| {
+                    if &**want == "*" { have.starts_with('*') } else { want == have }
+                };
+                id.len() >= instance.len() && instance.iter().zip(id).all(|(want, have)| same(want, have))
+            };
+            let found: Vec<EntityRef> = visible(model, model.everything(entity_type(field(query, "entityType"))?))
+                .into_iter()
+                .filter(|r| made(&model.info(*r).created_by))
+                .collect();
+            let originals: BTreeSet<crate::model::Tid> = evaluate(model, field(query, "derivedFrom"))
+                .map(|originals| originals.into_iter().map(|o| model.tid(o)).collect())
+                .unwrap_or_default();
+            let copies_of_those: Vec<EntityRef> = found
+                .iter()
+                .copied()
+                .filter(|r| {
+                    let ancestry = match model.entity(*r) {
+                        Some(entity) => &entity.ancestry,
+                        None => &model.bodies[r.body].ancestry,
+                    };
+                    ancestry.all.iter().any(|t| originals.contains(t))
+                })
+                .collect();
+            if copies_of_those.is_empty() { found } else { copies_of_those }
         }
         // The bodies in composite parts, and the composite parts containing bodies.
         "CONTAINED_IN_COMPOSITE" => {

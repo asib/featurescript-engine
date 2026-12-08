@@ -21,7 +21,7 @@ fn thickens_a_rounded_l() {
         })
         .collect();
     assert_eq!(corner.len(), 1);
-    let rounded = occt::fillet(&sheet, &corner, 0.002).unwrap().shape();
+    let rounded = occt::fillet(&sheet, &corner, 0.002, true).unwrap().shape();
     for (t1, t2) in [(0.0015, 0.0), (0.0, 0.0015), (0.00075, 0.00075)] {
         let solid = occt::thicken_sheet(&rounded, t1, t2).unwrap();
         let faces = solid.sub_shapes(ShapeKind::Face).len();
