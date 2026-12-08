@@ -8,10 +8,10 @@
 //! sweeps. Onshape's face is the ball's: 15.4825 mm², where OCCT's had 13.09, and it leaves 4.8398 mm² of the torus
 //! where OCCT's left 5.50. The case was 2.8 mm³ under Onshape's over its four such tips.
 //!
-//! The same shapes here: a wall, an anchor with R4 roots, its top rounded R1.2 along the roots, and the R3 fillet.
-//! Every number expected is Onshape's, from running this script's operations in a FeatureScript evaluation of a
-//! Part Studio (2026-12-08); its volume is 6864.916 mm³ where the engine's is 6864.918 mm³, so that is compared to
-//! 0.01 mm³.
+//! The same shapes here: a wall, an anchor with R4 roots, its top rounded R1.2 along the roots, and the root
+//! fillet, at R3 and at other radii. Every number expected is Onshape's, from running this script's operations in
+//! a FeatureScript evaluation of a Part Studio (2026-12-08). Areas are compared to 0.0005 mm² and volumes to 0.01
+//! mm³ (at R3 Onshape's volume is 6864.916 mm³, the engine's 6864.918 mm³).
 
 use fs_interp::run_with_large_stack;
 
@@ -26,7 +26,7 @@ function areas(context is Context, q is Query) returns array
     return sort(found, function(a, b) { return a - b; });
 }
 
-export function probe() returns array
+export function probe(radius is number) returns array
 {
     var context = newContextWithDefaults(millimeter);
     // The wall: its face at y 0, the body behind it.
@@ -58,7 +58,7 @@ export function probe() returns array
     }
     opFillet(context, makeId("round"), { "entities" : qUnion(top), "radius" : 1.2 * millimeter });
     const torus = qGeometry(qCreatedBy(makeId("round"), EntityType.FACE), GeometryType.TORUS);
-    var found = [size(top), size(roots), areas(context, torus)];
+    var found = concatenateArrays([[size(top), size(roots)], areas(context, torus)]);
     // The R3 fillet of the root: the edges where the wall's face meets the anchor's top and the two rounds.
     var root = [];
     for (var e in evaluateQuery(context, qOwnedByBody(body, EntityType.EDGE)))
@@ -67,29 +67,54 @@ export function probe() returns array
         if (abs(bounds.minCorner[1]) < 0.001 * millimeter && abs(bounds.maxCorner[1]) < 0.001 * millimeter && bounds.minCorner[2] > 6.7 * millimeter && bounds.maxCorner[2] < 8.001 * millimeter && bounds.minCorner[0] > 15 * millimeter && bounds.maxCorner[0] < 45 * millimeter)
             root = append(root, e);
     }
-    opFillet(context, makeId("root"), { "entities" : qUnion(root), "radius" : 3 * millimeter });
+    opFillet(context, makeId("root"), { "entities" : qUnion(root), "radius" : radius * millimeter });
     found = append(found, size(root));
-    found = append(found, areas(context, qCreatedBy(makeId("root"), EntityType.FACE)));
-    found = append(found, areas(context, torus));
-    return append(found, roundToPrecision(evVolume(context, { "entities" : body }) / millimeter ^ 3, 2));
+    found = concatenateArrays([found, areas(context, qCreatedBy(makeId("root"), EntityType.FACE)), areas(context, torus)]);
+    return append(found, roundToPrecision(evVolume(context, { "entities" : body }) / millimeter ^ 3, 4));
 }
 "#;
 
-#[test]
-fn a_fillet_running_to_a_point_is_the_rolling_ball_s() {
-    let found = run_with_large_stack(|| {
+/// What the script finds at a root radius: two top edges rounded and one root edge found; the two rounds' tori;
+/// three edges given the root fillet; its two tips and the straight stretch between them; what is left of the tori;
+/// and the volume.
+fn probe(radius: f64) -> Vec<f64> {
+    let found = run_with_large_stack(move || {
         let mut engine = fs_geom::engine();
         let module = engine.load_source("fillet_tip.fs", SOURCE).unwrap();
         engine
-            .eval(module, "toString(probe())")
+            .eval(module, &format!("toString(probe({radius}))"))
             .map(|v| v.as_str().unwrap_or_default().to_string())
             .map_err(|e| format!("{e:?}"))
-    });
-    // Two top edges rounded and one root edge found; the two rounds' tori; three edges given the R3 fillet, which
-    // makes the two tips, 15.4825 mm² each, and the straight stretch between them; what is left of the tori; and
-    // the volume.
-    assert_eq!(
-        found.unwrap(),
-        "[ 2 , 1 , [ 13.1346 , 13.1346 ] , 3 , [ 15.4825 , 15.4825 , 83.8528 ] , [ 8.1915 , 8.1915 ] , 6864.92 ]"
-    );
+    })
+    .unwrap();
+    found.split(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-')).filter_map(|n| n.parse().ok()).collect()
+}
+
+/// Asserts the script's numbers at a radius are Onshape's: the tips, the stretch between, the tori left, the volume.
+fn assert_onshape_s(radius: f64, tip: f64, stretch: f64, torus: f64, volume: f64) {
+    let found = probe(radius);
+    let expected = [2.0, 1.0, 13.1346, 13.1346, 3.0, tip, tip, stretch, torus, torus, volume];
+    assert_eq!(found.len(), expected.len(), "at radius {radius}: {found:?}");
+    for (k, (got, want)) in found.iter().zip(expected).enumerate() {
+        let within = if k + 1 == expected.len() { 0.01 } else { 0.0005 };
+        assert!((got - want).abs() <= within, "at radius {radius}: {found:?}, expected {expected:?}");
+    }
+}
+
+#[test]
+fn a_fillet_running_to_a_point_is_the_rolling_ball_s() {
+    // At R3, as on the enclosure: the two tips have 15.4825 mm² each.
+    assert_onshape_s(3.0, 15.4825, 83.8528, 8.1915, 6864.916);
+}
+
+#[test]
+fn at_other_radii_too() {
+    // (The ball's centres were first looked for along the curve where the two faces' offsets meet, which OCCT
+    // finds only loosely near the tip: at 1, 1.5 and 3.5 one tip of the two stayed as OCCT made it, 15.52 mm² for
+    // 19.51 mm² at 3.5.) At R0.5, where Onshape's tips have 1.679 mm², OCCT makes no fillet here at all, in metres
+    // or millimetres.
+    assert_onshape_s(1.0, 3.7801, 30.6388, 11.6231, 6828.08);
+    assert_onshape_s(1.5, 6.2262, 44.4868, 10.8749, 6833.885);
+    assert_onshape_s(2.0, 8.9809, 57.8053, 10.086, 6841.925);
+    assert_onshape_s(3.5, 19.5063, 97.026, 6.8414, 6880.22);
 }

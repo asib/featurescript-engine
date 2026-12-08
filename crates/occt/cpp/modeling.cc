@@ -124,9 +124,6 @@
 #include <TopTools_MapOfShape.hxx>
 #include <TopTools_MapIteratorOfMapOfShape.hxx>
 #include <ShapeBuild_ReShape.hxx>
-#include <GeomAPI_IntSS.hxx>
-#include <GeomAPI_ProjectPointOnCurve.hxx>
-#include <GeomAdaptor_Curve.hxx>
 #include <ShapeAnalysis_Surface.hxx>
 #include <Precision.hxx>
 #include <gp_Ax1.hxx>
@@ -834,34 +831,6 @@ gp_Pnt off_surface(const Handle(Geom_Surface) &surface, const gp_Pnt &point, dou
   return point.Translated(du.Crossed(dv).Normalized() * distance);
 }
 
-// How near a curve comes to a point, and where: at the foot of a perpendicular or at an end.
-double closest_on(const Handle(Geom_Curve) &curve, const gp_Pnt &point, double &at) {
-  double best = 1e300;
-  GeomAPI_ProjectPointOnCurve foot(point, curve);
-  if (foot.NbPoints() > 0) {
-    best = foot.LowerDistance();
-    at = foot.LowerDistanceParameter();
-  }
-  for (double end : {curve->FirstParameter(), curve->LastParameter()}) {
-    const double away = curve->Value(end).Distance(point);
-    if (away < best) {
-      best = away;
-      at = end;
-    }
-  }
-  return best;
-}
-
-// A stretch of a curve, from one parameter to another.
-struct Stretch {
-  Handle(Geom_Curve) curve;
-  double from, to;
-  double length() const {
-    GeomAdaptor_Curve along(curve);
-    return GCPnts_AbscissaPoint::Length(along, std::min(from, to), std::max(from, to));
-  }
-};
-
 // A fillet's faces that run to a point, each swapped for the surface a ball of the fillet's radius sweeps rolling
 // on the two faces beside it. Where two faces come to be tangent along the edge between them, a fillet of that
 // edge narrows to nothing there, and OCCT's face for it joins the fillet's last full section to that point with a
@@ -870,9 +839,12 @@ struct Stretch {
 // face there lies on the ball's surface to the 0.1 µm its STEP export is written to, and has 15.4825 mm² where
 // OCCT's has 13.09; the enclosure's case was 2.8 mm³ under Onshape's over four such tips.
 //
-// The ball's centre keeps to both faces' offsets by the radius, so its path is where those two surfaces meet. The
-// new surface is lofted through arcs about centres along that path, each from where the ball touches one face to
-// where it touches the other, and ends at the tip. It takes the old face's place, between the fillet's start edge
+// The ball's centre is the radius off both faces. Centres are found along the fillet, each from a point of the
+// old face's edge on one of the faces: off that face by the radius there, then brought onto both faces' offsets.
+// (Where the two offsets meet is a curve OCCT can find, but loosely near the tip, where they touch: on the
+// anchor's shapes at a radius of 1 the curve OCCT gives passes the tip's centre 0.2 mm off.) The new surface is
+// lofted through arcs about those centres, each from where the ball touches one face to where it touches the
+// other, and ends at the tip. It takes the old face's place, between the fillet's start edge
 // and two new edges along the faces, and the faces beside it are bounded by those. `fillet_faces` are the faces
 // the fillet made; `history` takes the changes. In the solid's own units, which must suit OCCT (millimetres).
 // The solid is returned as it was if no face needs it or the result isn't valid.
@@ -923,75 +895,20 @@ TopoDS_Shape with_ball_tips(const TopoDS_Shape &solid, const TopTools_MapOfShape
       }
       if (found != 2 || start_edge.IsNull() || support[0].IsNull() || support[1].IsNull()) continue;
       // The ball is on the side of each face that the other face's start lies on.
-      Handle(Geom_Surface) offsets[2];
       double side[2];
-      for (int k = 0; k < 2; ++k) {
+      for (int k = 0; k < 2; ++k)
         side[k] = off_surface(support[k], from[k], 1.0).Distance(from[1 - k]) < off_surface(support[k], from[k], -1.0).Distance(from[1 - k]) ? 1.0 : -1.0;
-        offsets[k] = new Geom_OffsetSurface(support[k], side[k] * radius);
-      }
       const gp_Pnt start_centre = off_surface(support[0], from[0], side[0] * radius);
-      const gp_Pnt end_centre = off_surface(support[0], tip_at, side[0] * radius);
       if (std::abs(start_centre.Distance(from[1]) - radius) > 1e-4 * radius) continue;
-      // The ball's path: the shortest way from the start centre to the end centre along one of the curves where
-      // the offsets meet, or along two that meet end to end. The curves are good to their tolerance and stop a
-      // little short of the end centre, where the two offsets touch.
-      GeomAPI_IntSS meet(offsets[0], offsets[1], 1e-9);
-      if (!meet.IsDone()) continue;
-      const double near = 1e-3 * radius;
-      std::vector<Stretch> path;
-      double shortest = 1e300;
-      for (int i = 1; i <= meet.NbLines(); ++i) {
-        const Handle(Geom_Curve) first = meet.Line(i);
-        double from_at = 0;
-        if (closest_on(first, start_centre, from_at) > near) continue;
-        for (int j = 1; j <= meet.NbLines(); ++j) {
-          const Handle(Geom_Curve) second = meet.Line(j);
-          double to_at = 0;
-          if (closest_on(second, end_centre, to_at) > near) continue;
-          std::vector<Stretch> way;
-          if (i == j) way.push_back({first, from_at, to_at});
-          for (double end : {first->FirstParameter(), first->LastParameter()})
-            for (double begin : {second->FirstParameter(), second->LastParameter()})
-              if (way.empty() && first->Value(end).Distance(second->Value(begin)) < near) {
-                way.push_back({first, from_at, end});
-                way.push_back({second, begin, to_at});
-              }
-          for (size_t k = way.size(); k-- > 0;)
-            if (way[k].length() < 1e-9 * radius) way.erase(way.begin() + k);
-          double total = 0;
-          for (const Stretch &stretch : way) total += stretch.length();
-          if (!way.empty() && total < shortest) {
-            shortest = total;
-            path = way;
-          }
-        }
-      }
-      if (path.empty()) continue;
-      // A face already on the ball's surface is left as it is.
-      {
-        BRepAdaptor_Surface surface(face);
-        double u0, u1, v0, v1;
-        BRepTools::UVBounds(face, u0, u1, v0, v1);
-        const gp_Pnt middle = surface.Value((u0 + u1) / 2, (v0 + v1) / 2);
-        double off = 1e300, at = 0;
-        for (const Stretch &stretch : path) off = std::min(off, std::abs(closest_on(stretch.curve, middle, at) - radius));
-        if (off < good) continue;
-      }
-      // The centre a fraction of the way along the path, brought to the radius off both faces.
-      const auto centre_at = [&](double fraction) {
-        double along = fraction * shortest;
-        gp_Pnt centre = end_centre;
-        for (size_t k = 0; k < path.size(); ++k) {
-          const double length = path[k].length();
-          if (along <= length || k + 1 == path.size()) {
-            GeomAdaptor_Curve curve(path[k].curve);
-            GCPnts_AbscissaPoint point(curve, path[k].to > path[k].from ? along : -along, path[k].from);
-            centre = path[k].curve->Value(point.IsDone() ? point.Parameter() : path[k].to);
-            break;
-          }
-          along -= length;
-        }
-        for (int pass = 0; pass < 30; ++pass) {
+      // The centre a fraction of the way along the fillet: off the first face by the radius at a point of the old
+      // face's edge there, then brought to the radius off both faces. `false` if it doesn't settle.
+      BRepAdaptor_Curve guide(sides[0]);
+      const bool tip_last = TopExp::LastVertex(sides[0]).IsSame(tip);
+      const double guide_from = tip_last ? guide.FirstParameter() : guide.LastParameter();
+      const double guide_to = tip_last ? guide.LastParameter() : guide.FirstParameter();
+      const auto centre_at = [&](double fraction, gp_Pnt &centre) {
+        centre = off_surface(support[0], guide.Value(guide_from + (guide_to - guide_from) * fraction), side[0] * radius);
+        for (int pass = 0; pass < 200; ++pass) {
           double off = 0;
           for (int k = 0; k < 2; ++k) {
             const gp_Pnt touch = nearest_on(support[k], centre);
@@ -999,15 +916,24 @@ TopoDS_Shape with_ball_tips(const TopoDS_Shape &solid, const TopTools_MapOfShape
             off = std::max(off, std::abs(gap));
             centre.Translate(gp_Vec(centre, touch).Normalized() * gap);
           }
-          if (off < 1e-11 * radius) break;
+          if (off < 1e-10 * radius) return true;
         }
-        return centre;
+        return false;
       };
+      // A face already on the ball's surface is left as it is: half way along, the ball's centre is the radius
+      // off it.
+      {
+        gp_Pnt centre;
+        if (!centre_at(0.5, centre)) continue;
+        const double off = std::abs(centre.Distance(nearest_on(BRep_Tool::Surface(face), centre)) - radius);
+        if (off < good) continue;
+      }
       BRepOffsetAPI_ThruSections loft(Standard_False, Standard_False, 1e-9 * radius);
       loft.CheckCompatibility(Standard_False);
       int arcs = 0;
       for (int n = 0; n < sections; ++n) {
-        const gp_Pnt centre = n == 0 ? start_centre : centre_at(double(n) / sections);
+        gp_Pnt centre = start_centre;
+        if (n > 0 && !centre_at(double(n) / sections, centre)) continue;
         const gp_Pnt a = nearest_on(support[0], centre), b = nearest_on(support[1], centre);
         const gp_Vec middle = (gp_Vec(centre, a) + gp_Vec(centre, b)).Normalized();
         GC_MakeArcOfCircle arc(a, centre.Translated(middle * radius), b);
