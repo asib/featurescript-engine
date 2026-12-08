@@ -83,6 +83,8 @@
 #include <TopoDS_Wire.hxx>
 #include <ShapeFix_Solid.hxx>
 #include <ShapeFix_Shape.hxx>
+#include <ShapeFix_ShapeTolerance.hxx>
+#include <ShapeBuild_Edge.hxx>
 #include <ShapeAnalysis_Surface.hxx>
 #include <Geom_Surface.hxx>
 #include <Precision.hxx>
@@ -1650,15 +1652,24 @@ bool collapsed_loop(const TopoDS_Edge &edge) {
 // rivet of a tact switch on one of the PAPR enclosure's boards is a dome, a surface round the rivet's axis that
 // stops 1 µm short of it, and a flat face that closes the tip, the loop between them written as a line 2 µm long
 // run both ways. Onshape has all of the switch's 47 faces. The loop is replaced by the surface's own rim, a curve
-// of constant parameter through the loop's start, when that rim lies as near the start as the loop does. OCCT's
-// healing, which the loop stopped, is then run: it gives the solid's round faces their seams. A solid that doesn't
-// come out valid is left as it was read.
+// of constant parameter through the loop's start, when that rim lies as near the start as the loop does. A line
+// run both ways turns neither way round, so the rim's sense is taken from the surface: the face lies to the left of
+// its boundary. OCCT's healing, which the loop stopped, is then run: it gives the solid's round faces their seams.
+// What the stopped healing had made of the surface's other edges is dropped first (in metres it left the dome's
+// base a curve on the surface going half way round, good to a millimetre). A solid that doesn't come out valid is
+// left as it was read.
 TopoDS_Shape with_collapsed_loops_as_rims(const TopoDS_Shape &solid) {
-  TopTools_IndexedDataMapOfShapeListOfShape faces_of;
-  TopExp::MapShapesAndAncestors(solid, TopAbs_EDGE, TopAbs_FACE, faces_of);
-  Handle(BRepTools_ReShape) reshape = new BRepTools_ReShape;
+  bool any = false;
+  for (TopExp_Explorer edge(solid, TopAbs_EDGE); edge.More() && !any; edge.Next())
+    any = collapsed_loop(TopoDS::Edge(edge.Current()));
+  if (!any) return solid;
   bool found = false;
   try {
+    // The mending is of a copy: the solid stays as it was read if it fails.
+    const TopoDS_Shape copy = BRepBuilderAPI_Copy(solid).Shape();
+    TopTools_IndexedDataMapOfShapeListOfShape faces_of;
+    TopExp::MapShapesAndAncestors(copy, TopAbs_EDGE, TopAbs_FACE, faces_of);
+    Handle(BRepTools_ReShape) reshape = new BRepTools_ReShape;
     for (int i = 1; i <= faces_of.Extent(); ++i) {
       const TopoDS_Edge edge = TopoDS::Edge(faces_of.FindKey(i));
       if (!collapsed_loop(edge)) continue;
@@ -1672,10 +1683,13 @@ TopoDS_Shape with_collapsed_loops_as_rims(const TopoDS_Shape &solid) {
       for (TopTools_ListIteratorOfListOfShape face(faces_of(i)); face.More(); face.Next()) {
         const Handle(Geom_Surface) surface = BRep_Tool::Surface(TopoDS::Face(face.Value()));
         if (surface.IsNull()) continue;
-        const gp_Pnt2d at = ShapeAnalysis_Surface(surface).ValueOfUV(start, Precision::Confusion());
-        Handle(Geom_Curve) rim;
-        if (surface->IsUClosed()) rim = surface->VIso(at.Y());
-        else if (surface->IsVClosed()) rim = surface->UIso(at.X());
+        Handle(ShapeAnalysis_Surface) on_surface = new ShapeAnalysis_Surface(surface);
+        const gp_Pnt2d at = on_surface->ValueOfUV(start, Precision::Confusion());
+        // The rim runs along u at a v, or along v at a u.
+        const bool along_u = surface->IsUClosed();
+        if (!along_u && !surface->IsVClosed()) continue;
+        const double rim_at = along_u ? at.Y() : at.X();
+        const Handle(Geom_Curve) rim = along_u ? surface->VIso(rim_at) : surface->UIso(rim_at);
         if (rim.IsNull()) continue;
         const double from = rim->FirstParameter(), to = rim->LastParameter();
         double far = 0;
@@ -1683,13 +1697,35 @@ TopoDS_Shape with_collapsed_loops_as_rims(const TopoDS_Shape &solid) {
         if (far > 2 * extent + Precision::Confusion()) continue;
         BRepBuilderAPI_MakeEdge made(rim);
         if (!made.IsDone()) continue;
-        reshape->Replace(edge, made.Edge().Oriented(edge.Orientation()));
+        // Which way the face's boundary takes the loop, and where the face's other edges lie beside the rim.
+        TopAbs_Orientation has = TopAbs_FORWARD;
+        double others_at = rim_at;
+        for (TopExp_Explorer other(face.Value().Oriented(TopAbs_FORWARD), TopAbs_EDGE); other.More(); other.Next()) {
+          const TopoDS_Edge bounding = TopoDS::Edge(other.Current());
+          if (bounding.IsSame(edge)) {
+            has = bounding.Orientation();
+            continue;
+          }
+          ShapeBuild_Edge().RemovePCurve(bounding, TopoDS::Face(face.Value()));
+          ShapeFix_ShapeTolerance().SetTolerance(bounding, Precision::Confusion());
+          double from_other, to_other;
+          const Handle(Geom_Curve) others = BRep_Tool::Curve(bounding, from_other, to_other);
+          if (others.IsNull()) continue;
+          const gp_Pnt2d there = on_surface->ValueOfUV(others->Value(from_other), Precision::Confusion());
+          others_at = along_u ? there.Y() : there.X();
+        }
+        // With the face below it in v, a rim along u bounds the face running against u; with the face below it
+        // in u, a rim along v runs along v.
+        const bool above = rim_at > others_at;
+        const TopAbs_Orientation wanted = (along_u ? !above : above) ? TopAbs_FORWARD : TopAbs_REVERSED;
+        reshape->Replace(edge.Oriented(TopAbs_FORWARD),
+                         made.Edge().Oriented(has == wanted ? TopAbs_FORWARD : TopAbs_REVERSED));
         found = true;
         break;
       }
     }
     if (!found) return solid;
-    Handle(ShapeFix_Shape) fix = new ShapeFix_Shape(reshape->Apply(solid));
+    Handle(ShapeFix_Shape) fix = new ShapeFix_Shape(reshape->Apply(copy));
     fix->Perform();
     const TopoDS_Shape fixed = fix->Shape();
     if (BRepCheck_Analyzer(fixed).IsValid()) return fixed;
