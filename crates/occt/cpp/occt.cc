@@ -53,6 +53,8 @@
 #include <Interface_InterfaceModel.hxx>
 #include <Interface_Static.hxx>
 #include <STEPCAFControl_Writer.hxx>
+#include <TDF_LabelSequence.hxx>
+#include <STEPCAFControl_Reader.hxx>
 #include <STEPControl_Reader.hxx>
 #include <StepData_StepModel.hxx>
 #include <ShapeUpgrade_ShapeDivideArea.hxx>
@@ -1585,26 +1587,40 @@ void write_step(const ShapeList &shapes, const rust::Vec<rust::String> &names, r
   XCAFApp_Application::GetApplication()->Close(document);
 }
 
-// A body of triangles and no surfaces, as an uploaded mesh (an STL) comes in: one face holding them all, in a
-// closed shell in a solid if `closed`, else in a shell. `nodes` are x, y, z in metres; `triangles` three node
-// indices each, from 0, anticlockwise seen from outside.
-std::unique_ptr<Shape> mesh_body(rust::Slice<const double> nodes, rust::Slice<const uint32_t> triangles, bool closed) {
-  const int node_count = static_cast<int>(nodes.size() / 3), triangle_count = static_cast<int>(triangles.size() / 3);
-  if (node_count < 3 || triangle_count < 1) throw std::invalid_argument("a mesh needs a triangle");
-  Handle(Poly_Triangulation) mesh = new Poly_Triangulation(node_count, triangle_count, Standard_False);
-  for (int i = 0; i < node_count; ++i) mesh->SetNode(i + 1, gp_Pnt(nodes[3 * i], nodes[3 * i + 1], nodes[3 * i + 2]));
-  for (int i = 0; i < triangle_count; ++i) {
-    const uint32_t a = triangles[3 * i], b = triangles[3 * i + 1], c = triangles[3 * i + 2];
-    if (a >= nodes.size() / 3 || b >= nodes.size() / 3 || c >= nodes.size() / 3)
-      throw std::invalid_argument("a mesh triangle names a node that isn't there");
-    mesh->SetTriangle(i + 1, Poly_Triangle(static_cast<int>(a) + 1, static_cast<int>(b) + 1, static_cast<int>(c) + 1));
-  }
+// A body of triangles and no surfaces, as an uploaded mesh (an STL) comes in: a face for each connected piece of
+// the mesh, as Onshape has (seven for the PAPR enclosure's battery scan, a shell and six specks), in a closed shell
+// in a solid if `closed`, else in a shell. Each piece's nodes follow the last's in `nodes`, x, y, z in metres, and
+// its triangles the last's in `triangles`, three of the piece's own node indices each, from 0, anticlockwise seen
+// from outside; `node_counts` and `triangle_counts` say how many each piece has.
+std::unique_ptr<Shape> mesh_body(rust::Slice<const double> nodes, rust::Slice<const uint32_t> node_counts,
+                                 rust::Slice<const uint32_t> triangles, rust::Slice<const uint32_t> triangle_counts,
+                                 bool closed) {
+  if (node_counts.empty() || node_counts.size() != triangle_counts.size())
+    throw std::invalid_argument("a mesh needs a piece, and a count of nodes and of triangles for each");
   BRep_Builder builder;
-  TopoDS_Face face;
-  builder.MakeFace(face, mesh);
   TopoDS_Shell shell;
   builder.MakeShell(shell);
-  builder.Add(shell, face);
+  size_t node = 0, triangle = 0;
+  for (size_t piece = 0; piece < node_counts.size(); ++piece) {
+    const uint32_t node_count = node_counts[piece], triangle_count = triangle_counts[piece];
+    if (node_count < 3 || triangle_count < 1 || 3 * (node + node_count) > nodes.size() ||
+        3 * (triangle + triangle_count) > triangles.size())
+      throw std::invalid_argument("a mesh piece needs a triangle, and its nodes and triangles given");
+    Handle(Poly_Triangulation) mesh =
+        new Poly_Triangulation(static_cast<int>(node_count), static_cast<int>(triangle_count), Standard_False);
+    for (uint32_t i = 0; i < node_count; ++i, ++node)
+      mesh->SetNode(static_cast<int>(i) + 1, gp_Pnt(nodes[3 * node], nodes[3 * node + 1], nodes[3 * node + 2]));
+    for (uint32_t i = 0; i < triangle_count; ++i, ++triangle) {
+      const uint32_t a = triangles[3 * triangle], b = triangles[3 * triangle + 1], c = triangles[3 * triangle + 2];
+      if (a >= node_count || b >= node_count || c >= node_count)
+        throw std::invalid_argument("a mesh triangle names a node that isn't there");
+      mesh->SetTriangle(static_cast<int>(i) + 1,
+                        Poly_Triangle(static_cast<int>(a) + 1, static_cast<int>(b) + 1, static_cast<int>(c) + 1));
+    }
+    TopoDS_Face face;
+    builder.MakeFace(face, mesh);
+    builder.Add(shell, face);
+  }
   if (!closed) return wrap(shell);
   shell.Closed(Standard_True);
   TopoDS_Solid solid;
@@ -1668,15 +1684,46 @@ TopoDS_Shape as_solid(const TopoDS_Shape &shape) {
   return solid;
 }
 
-// Every solid under a shape the reader transferred, where the file's assembly puts it: a component used twice is
-// found twice, each with its own placement.
-void placed_solids(const TopoDS_Shape &shape, std::vector<TopoDS_Shape> &out) {
-  if (shape.ShapeType() == TopAbs_SOLID) {
-    out.push_back(shape);
+// A solid where a file's assembly puts it, with the name of the product it is written in and how deep in the
+// assembly that product is used (0: at the top).
+struct PlacedSolid {
+  TopoDS_Shape solid;
+  std::string product;
+  int depth;
+};
+
+std::string label_name(const TDF_Label &label) {
+  Handle(TDataStd_Name) name;
+  if (!label.FindAttribute(TDataStd_Name::GetID(), name)) return "";
+  return TCollection_AsciiString(name->Get()).ToCString();
+}
+
+// Every solid under a product, placed: a component used twice is found twice, each with its own placement.
+void placed_solids(const Handle(XCAFDoc_ShapeTool) &tool, const TDF_Label &label, const TopLoc_Location &location,
+                   int depth, std::vector<PlacedSolid> &out) {
+  if (tool->IsAssembly(label)) {
+    TDF_LabelSequence components;
+    tool->GetComponents(label, components);
+    for (int i = 1; i <= components.Length(); ++i) {
+      TDF_Label product;
+      if (!tool->GetReferredShape(components(i), product)) continue;
+      placed_solids(tool, product, location * tool->GetLocation(components(i)), depth + 1, out);
+    }
     return;
   }
-  if (shape.ShapeType() > TopAbs_SOLID) return;
-  for (TopoDS_Iterator it(shape); it.More(); it.Next()) placed_solids(it.Value(), out);
+  const std::string product = label_name(label);
+  for (TopExp_Explorer solid(tool->GetShape(label), TopAbs_SOLID); solid.More(); solid.Next())
+    out.push_back({solid.Current().Moved(location), product, depth});
+}
+
+// What a part made of a solid is called, as Onshape names the parts of an assembly it flattens. A solid with a name
+// keeps it, after its product's name and two underscores unless the product is the file's top one ("Panel
+// Nut:1__Body1" beside "Body1" in the PAPR enclosure's switch); one without takes its product's name (all 160 names
+// Onshape shows for the enclosure's KiCad board: twenty tracks called "..._copper", each pin after its own product).
+// The same solid placed again is numbered from "_1" ("TS6-THT_H-8.0 v1:1__Body1_1", a second tact switch).
+std::string part_name(const std::string &solid, const PlacedSolid &placed, int repeat) {
+  std::string name = solid.empty() ? placed.product : placed.depth == 0 ? solid : placed.product + "__" + solid;
+  return repeat == 0 ? name : name + "_" + std::to_string(repeat);
 }
 
 }  // namespace
@@ -1684,41 +1731,73 @@ void placed_solids(const TopoDS_Shape &shape, std::vector<TopoDS_Shape> &out) {
 // Reads every MANIFOLD_SOLID_BREP of a STEP file, in metres, with the name written on it, in the file's order.
 // Flattened, an assembly's solid is read once for every place the assembly puts it, as Onshape's import of an
 // assembly into one Part Studio brings in its parts (a KiCad board's resistor, one solid used five times, is five
-// parts, each in its place). Otherwise each solid is read once, as its own product has it.
+// parts, each in its place), and named as Onshape names them. Otherwise each solid is read once, as its own
+// product has it, under its own name.
 std::unique_ptr<ShapeList> read_step(rust::Str path, bool flatten, rust::Vec<rust::String> &names) {
   ONE_STEP_AT_A_TIME;
   quiet();
-  STEPControl_Reader reader;
-  if (reader.ReadFile(std::string(path).c_str()) != IFSelect_RetDone) throw std::runtime_error("STEP read failed");
-  // The system unit is in millimetres, and setting it only takes effect once a file is loaded.
-  reader.SetSystemLengthUnit(1000.0);
-  reader.TransferRoots();
-  std::vector<TopoDS_Shape> placed;
-  if (flatten)
-    for (int i = 1; i <= reader.NbShapes(); ++i) placed_solids(reader.Shape(i), placed);
-  Handle(Transfer_TransientProcess) process = reader.WS()->TransferReader()->TransientProcess();
-  Handle(Interface_InterfaceModel) model = reader.Model();
   auto out = std::make_unique<ShapeList>();
-  for (int i = 1; i <= model->NbEntities(); ++i) {
-    Handle(StepShape_ManifoldSolidBrep) brep = Handle(StepShape_ManifoldSolidBrep)::DownCast(model->Value(i));
-    if (brep.IsNull()) continue;
-    TopoDS_Shape shape = TransferBRep::ShapeResult(process, brep);
-    if (shape.IsNull()) continue;
-    const std::string name = brep->Name().IsNull() ? "" : brep->Name()->ToCString();
+  // Each solid as the reader made it, with its name, in the file's order.
+  const auto solids = [](const STEPControl_Reader &reader) {
+    std::vector<std::pair<TopoDS_Shape, std::string>> found;
+    Handle(Transfer_TransientProcess) process = reader.WS()->TransferReader()->TransientProcess();
+    Handle(Interface_InterfaceModel) model = reader.Model();
+    for (int i = 1; i <= model->NbEntities(); ++i) {
+      Handle(StepShape_ManifoldSolidBrep) brep = Handle(StepShape_ManifoldSolidBrep)::DownCast(model->Value(i));
+      if (brep.IsNull()) continue;
+      TopoDS_Shape shape = TransferBRep::ShapeResult(process, brep);
+      if (!shape.IsNull()) found.emplace_back(shape, brep->Name().IsNull() ? "" : brep->Name()->ToCString());
+    }
+    return found;
+  };
+  if (!flatten) {
+    STEPControl_Reader reader;
+    if (reader.ReadFile(std::string(path).c_str()) != IFSelect_RetDone) throw std::runtime_error("STEP read failed");
+    // The system unit is in millimetres, and setting it only takes effect once a file is loaded.
+    reader.SetSystemLengthUnit(1000.0);
+    reader.TransferRoots();
+    for (const auto &[shape, name] : solids(reader)) {
+      out->shapes.push_back(as_solid(without_unbounded_faces(shape)));
+      names.push_back(name);
+    }
+    return out;
+  }
+  // The assembly's structure is read into a document, whose unit, metres, the reader takes up.
+  STEPCAFControl_Reader reader;
+  reader.SetNameMode(Standard_True);
+  if (reader.ReadFile(std::string(path).c_str()) != IFSelect_RetDone) throw std::runtime_error("STEP read failed");
+  Handle(TDocStd_Document) document;
+  XCAFApp_Application::GetApplication()->NewDocument("MDTV-XCAF", document);
+  XCAFDoc_DocumentTool::SetLengthUnit(document, 1.0);
+  if (!reader.Transfer(document)) {
+    XCAFApp_Application::GetApplication()->Close(document);
+    throw std::runtime_error("STEP transfer failed");
+  }
+  Handle(XCAFDoc_ShapeTool) tool = XCAFDoc_DocumentTool::ShapeTool(document->Main());
+  std::vector<PlacedSolid> placed;
+  TDF_LabelSequence top;
+  tool->GetFreeShapes(top);
+  for (int i = 1; i <= top.Length(); ++i) placed_solids(tool, top(i), TopLoc_Location(), 0, placed);
+  for (const auto &[shape, name] : solids(reader.Reader())) {
     // Where the assembly puts this solid. One it puts nowhere is read as it is written.
-    std::vector<TopoDS_Shape> found;
-    for (const TopoDS_Shape &solid : placed)
-      if (solid.IsPartner(shape)) found.push_back(solid);
-    if (found.empty()) found.push_back(shape);
-    for (const TopoDS_Shape &solid : found) {
+    int repeat = 0;
+    for (const PlacedSolid &at : placed) {
+      if (!at.solid.IsPartner(shape)) continue;
       // A placed solid gets geometry of its own, so no two parts share faces.
-      TopoDS_Shape part = solid;
-      if (!solid.Location().IsIdentity() || found.size() > 1)
-        part = BRepBuilderAPI_Transform(solid.Located(TopLoc_Location()), solid.Location().Transformation(), Standard_True).Shape();
+      TopoDS_Shape part = at.solid;
+      if (!part.Location().IsIdentity())
+        part = BRepBuilderAPI_Transform(part.Located(TopLoc_Location()), part.Location().Transformation(), Standard_True).Shape();
+      else if (repeat > 0)
+        part = BRepBuilderAPI_Copy(part, Standard_True).Shape();
       out->shapes.push_back(as_solid(without_unbounded_faces(part)));
+      names.push_back(part_name(name, at, repeat++));
+    }
+    if (repeat == 0) {
+      out->shapes.push_back(as_solid(without_unbounded_faces(shape)));
       names.push_back(name);
     }
   }
+  XCAFApp_Application::GetApplication()->Close(document);
   return out;
 }
 

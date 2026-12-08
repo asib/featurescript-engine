@@ -5,7 +5,12 @@
 //! at its place: the enclosure names the board's parts by the corners Onshape gives them. Here every solid was read
 //! once, where it was written, so the board's parts lay in a heap at the origin.
 //!
-//! An import that doesn't flatten still reads each solid once, as written.
+//! The parts are named as Onshape names them: a named solid after its product, two underscores between; an unnamed
+//! one by its product's name alone; and the same solid placed again is numbered from "_1". That gives every name
+//! Onshape shows for the board's parts (160 of its 175; the enclosure renames the rest), "..._copper" for each of
+//! its twenty tracks among them. Those parts had no names here.
+//!
+//! An import that doesn't flatten still reads each solid once, as written, under its own name.
 //!
 //! `tests/data/two_blocks_two_pins.step`, in metres: a 10 x 20 x 30 mm block named Body1, used at x 100 and, turned a
 //! quarter about z, at y 50; and a pair of unnamed pins 5 apart (radius 2, 10 long), the pair used once, 100 up.
@@ -52,11 +57,13 @@ fn probe(flatten: bool) -> String {
 
 #[test]
 fn a_flattened_assembly_s_solids_are_read_where_it_puts_them() {
-    // The block at x 100, and turned at y 50 (its 20 mm along -x); the two pins 100 up, 5 apart.
+    // The block at x 100, and turned at y 50 (its 20 mm along -x); the two pins 100 up, 5 apart. The block's solid
+    // is named after its product, the pin's has only its product's name, and each second placing is numbered.
     assert_eq!(
         probe(true),
-        "[ [ Body1 , [ 100 , 0 , 0 ] , [ 110 , 20 , 30 ] , 6000 ] , [ Body1 , [ -20 , 50 , 0 ] , [ 0 , 60 , 30 ] , 6000 ] , \
-         [ undefined , [ -2 , -2 , 100 ] , [ 2 , 2 , 110 ] , 125.7 ] , [ undefined , [ 3 , -2 , 100 ] , [ 7 , 2 , 110 ] , 125.7 ] ]"
+        "[ [ block__Body1 , [ 100 , 0 , 0 ] , [ 110 , 20 , 30 ] , 6000 ] , \
+         [ block__Body1_1 , [ -20 , 50 , 0 ] , [ 0 , 60 , 30 ] , 6000 ] , \
+         [ pin , [ -2 , -2 , 100 ] , [ 2 , 2 , 110 ] , 125.7 ] , [ pin_1 , [ 3 , -2 , 100 ] , [ 7 , 2 , 110 ] , 125.7 ] ]"
     );
 }
 

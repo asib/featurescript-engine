@@ -455,7 +455,13 @@ mod ffi {
         fn write_step(shapes: &ShapeList, names: &Vec<String>, path: &str) -> Result<()>;
         fn mesh_triangles(s: &Shape, deflection: f64) -> Result<Vec<f64>>;
         fn read_step(path: &str, flatten: bool, names: &mut Vec<String>) -> Result<UniquePtr<ShapeList>>;
-        fn mesh_body(nodes: &[f64], triangles: &[u32], closed: bool) -> Result<UniquePtr<Shape>>;
+        fn mesh_body(
+            nodes: &[f64],
+            node_counts: &[u32],
+            triangles: &[u32],
+            triangle_counts: &[u32],
+            closed: bool,
+        ) -> Result<UniquePtr<Shape>>;
         fn shape_is_mesh(s: &Shape) -> bool;
     }
 }
@@ -1675,12 +1681,15 @@ pub fn read_step(path: &str, flatten: bool) -> Result<Vec<(String, Shape)>> {
     Ok(names.into_iter().zip(shapes).collect())
 }
 
-/// A body of triangles and no surfaces, as an uploaded mesh comes in: a solid if `closed`, else a sheet. The nodes
-/// are in metres; each triangle names three of them, anticlockwise seen from outside.
-pub fn mesh_body(nodes: &[Vec3], triangles: &[[u32; 3]], closed: bool) -> Result<Shape> {
-    let nodes: Vec<f64> = nodes.iter().flat_map(|p| [p.x, p.y, p.z]).collect();
-    let triangles: Vec<u32> = triangles.iter().flatten().copied().collect();
-    Ok(Shape::new(ffi::mesh_body(&nodes, &triangles, closed)?))
+/// A body of triangles and no surfaces, as an uploaded mesh comes in: a solid if `closed`, else a sheet, with a face
+/// for each of `pieces`. A piece is its nodes, in metres, and its triangles, each naming three of those nodes,
+/// anticlockwise seen from outside.
+pub fn mesh_body(pieces: &[(Vec<Vec3>, Vec<[u32; 3]>)], closed: bool) -> Result<Shape> {
+    let nodes: Vec<f64> = pieces.iter().flat_map(|(nodes, _)| nodes).flat_map(|p| [p.x, p.y, p.z]).collect();
+    let node_counts: Vec<u32> = pieces.iter().map(|(nodes, _)| nodes.len() as u32).collect();
+    let triangles: Vec<u32> = pieces.iter().flat_map(|(_, triangles)| triangles).flatten().copied().collect();
+    let triangle_counts: Vec<u32> = pieces.iter().map(|(_, triangles)| triangles.len() as u32).collect();
+    Ok(Shape::new(ffi::mesh_body(&nodes, &node_counts, &triangles, &triangle_counts, closed)?))
 }
 
 impl Vec3 {
