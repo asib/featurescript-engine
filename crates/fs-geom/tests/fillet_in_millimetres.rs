@@ -5,7 +5,9 @@
 //! tangent, so the root fillet narrows to nothing at each end. OCCT's tolerances are fixed in model units and sized
 //! for millimetres; in metres, as the engine models, OCCT's fillet failed there, and the fillet fell back to a
 //! straight piece along the top edge alone, with flat ends. In millimetres OCCT makes the fillet with its tapering
-//! ends, the faces Onshape makes.
+//! ends, the faces Onshape makes; each end is then given the rolling ball's surface, which OCCT's isn't
+//! (`fillet_tip.rs`). The numbers expected are Onshape's, from running this script's operations in a FeatureScript
+//! evaluation of a Part Studio (2026-12-08).
 
 use fs_interp::run_with_large_stack;
 
@@ -73,8 +75,8 @@ fn a_fillet_narrowing_to_nothing_is_made_in_millimetres() {
     });
     // Three faces more: the fillet's cylinder along the top edge, and a face tapering to a point at each end. The
     // cylinder runs between the points where the ball's foot on the tab's top reaches the rim's fillet, 17.794 apart,
-    // and adds 9 (1 - π/4) = 1.9314 along that length (34.37). Each tapering end adds 2.92 as OCCT makes it, to
-    // 40.20 in all; a rolling ball's would be 3.80, OCCT's face being narrower than the ball's. Without the retry the
-    // fillet was the straight piece along the whole top edge, flat at both ends: 13657.33 with 34 faces.
-    assert_eq!(found.unwrap(), "[ [ [ 13616.09 , 29 ] ] , [ [ 13656.29 , 32 ] ] ]");
+    // and adds 9 (1 - π/4) = 1.9314 along that length (34.37). Each tapering end adds 3.61, to 41.59 in all; as
+    // OCCT made the ends, narrower than the ball's, each added 2.92. Without the retry the fillet was the straight
+    // piece along the whole top edge, flat at both ends: 13657.33 with 34 faces.
+    assert_eq!(found.unwrap(), "[ [ [ 13616.09 , 29 ] ] , [ [ 13657.68 , 32 ] ] ]");
 }
