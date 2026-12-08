@@ -506,11 +506,43 @@ fn names_mesh(model: &Model, definition: &Value) -> bool {
 /// their places. The PAPR enclosure's V72 (asib/papr-enclosure-featurescript, generated/v72_enclosure.fs) extrudes
 /// eight inserts at once, later moves four of them and then the other four, and names all eight by their order in
 /// `qCreatedBy` of the extrude: Onshape has them as extruded, where the last moved came last here. A body's
-/// transient id says when it was made, and what replaces a body keeps its id; a piece split off one is new.
+/// transient id says when it was made, and what replaces a body keeps its id; the pieces of a body cut apart are
+/// new.
 fn in_order_made(model: &mut Model) {
     if !model.bodies.is_sorted_by_key(|b| b.tid) {
         model.bodies.sort_by_key(|b| b.tid);
     }
+}
+
+/// The pieces an operation cut a body into, in the order Onshape lists them. Onshape gives the pieces no place the
+/// body had: they come after every body there was, as new ones, and none of them is first for being the largest.
+/// Asked in a FeatureScript evaluation (2026-12-08), Onshape lists the two pieces of a block cut across with the
+/// one at the lower end first, whichever is larger, along x, y or z, cut by a slab or split by a plane; three
+/// pieces cut along a block's length as the two ends, then the middle; and a block with a corner cut off as the
+/// block, then the corner. The V72 enclosure names the halves of its blower mounting plate by their order, and
+/// Onshape's first is the one lower in y, which has the fewer faces.
+///
+/// That is the order here: the pieces that hold one of the body's faces whole come first, then those made only
+/// of parts of its faces and of cuts (a middle, a corner); and each lot in the order their boxes start, by x, then
+/// y, then z. Which piece Onshape puts first follows from how its kernel hands down the body's faces, which isn't
+/// known; this rule gives the fourteen orders above.
+pub(crate) fn pieces_in_order(body: &crate::model::Body, pieces: Vec<Shape>) -> Vec<Shape> {
+    if pieces.len() < 2 {
+        return pieces;
+    }
+    let mut keyed: Vec<(bool, [f64; 3], Shape)> = pieces
+        .into_iter()
+        .map(|piece| {
+            let faces = piece.sub_shapes(ShapeKind::Face);
+            let only_parts = !body.faces.iter().any(|f| faces.iter().any(|g| g.is_same(&f.shape)));
+            let corner = piece.bounding_box(false).map_or([0.0; 3], |b| [b.min.x, b.min.y, b.min.z]);
+            (only_parts, corner, piece)
+        })
+        .collect();
+    // Boxes that start within a nanometre of each other start together.
+    let cell = |v: f64| (v * 1e9).round() as i64;
+    keyed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.map(cell).cmp(&b.1.map(cell))));
+    keyed.into_iter().map(|(_, _, piece)| piece).collect()
 }
 
 /// A composite part's shape is its bodies' shapes as they are now (an aligned section cuts them, batch 090 c010).
@@ -1109,7 +1141,6 @@ fn boolean_bodies_with(
         // Solids, or for sheets, shells of the faces connected through shared edges.
         let result = op.shape();
         let mut pieces = result.sub_shapes(ShapeKind::Solid);
-        let solids = !pieces.is_empty();
         if pieces.is_empty() {
             pieces = occt::connected_shells(&result).map_err(occt_error)?;
             {
@@ -1161,25 +1192,18 @@ fn boolean_bodies_with(
                 owner.unwrap_or(0)
             })
             .collect();
-        // An input that comes apart lives on as its largest piece, and the rest are new bodies: the V72 enclosure
-        // cuts its blower mounting plate in two and names the halves by their order, Onshape's first the larger
-        // (the one case known; pieces as large as each other are taken as OCCT gives them).
-        let size = |piece: &Shape| if solids { piece.volume() } else { piece.area() }.unwrap_or(0.0);
-        let mut keeps: Vec<Option<(usize, f64)>> = vec![None; input_bodies.len()];
-        for (n, (piece, &owner)) in pieces.iter().zip(&owners).enumerate() {
-            if owners.iter().filter(|&&o| o == owner).count() < 2 {
-                keeps[owner] = Some((n, 0.0));
-                continue;
-            }
-            let size = size(piece);
-            if keeps[owner].is_none_or(|(_, largest)| size > largest * (1.0 + 1e-9)) {
-                keeps[owner] = Some((n, size));
-            }
+        // An input left in one piece is still that body. One cut apart is gone, and its pieces are new bodies, in
+        // the order Onshape lists them ([`pieces_in_order`]).
+        let mut apart: Vec<Vec<Shape>> = vec![Vec::new(); input_bodies.len()];
+        for (piece, owner) in pieces.into_iter().zip(owners) {
+            apart[owner].push(piece);
         }
-        for (n, (solid, owner)) in pieces.into_iter().zip(owners).enumerate() {
+        for (owner, pieces) in apart.into_iter().enumerate() {
             let body = &input_bodies[owner];
-            let tid = keeps[owner].is_some_and(|(keeper, _)| keeper == n).then_some(body.tid);
-            results.push((solid, body.clone(), tid, origins.clone()));
+            let whole = pieces.len() == 1;
+            for piece in pieces_in_order(body, pieces) {
+                results.push((piece, body.clone(), whole.then_some(body.tid), origins.clone()));
+            }
         }
     }
     model.remove_bodies(&consumed);

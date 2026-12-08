@@ -92,9 +92,9 @@ pub fn split_part(model: &mut Model, id: FeatureId, definition: &Value) -> R<Val
             crate::model::BodyType::Wire => ShapeKind::Edge,
             _ => continue,
         };
-        let mut first = true;
+        // The pieces kept, with the side of the tool each is on, for qSplitBy (in front: along the tool's normal).
+        let mut kept: Vec<(Shape, Option<bool>)> = Vec::new();
         for piece in op.shape().sub_shapes(kind) {
-            // Which side of the tool the piece is on, for qSplitBy (in front: along the tool's normal).
             let mut back = None;
             if let Some(frame) = plane {
                 let centre = piece.centroid().map_err(occt_error)?;
@@ -104,8 +104,14 @@ pub fn split_part(model: &mut Model, id: FeatureId, definition: &Value) -> R<Val
                 }
                 back = Some(!front);
             }
-            let tid = first.then_some(body.tid);
-            first = false;
+            kept.push((piece, back));
+        }
+        // A body left in one piece is still that body; the pieces of one split are new bodies, in Onshape's order.
+        let whole = kept.len() == 1;
+        let ordered = super::pieces_in_order(&body, kept.iter().map(|(piece, _)| piece.clone()).collect());
+        for piece in ordered {
+            let back = kept.iter().find(|(other, _)| other.is_same(&piece)).and_then(|(_, back)| *back);
+            let tid = whole.then_some(body.tid);
             results.push((NewBody { tid, ..NewBody::replacing(&body, piece) }, origins.clone(), back, cut_faces.clone()));
         }
     }
