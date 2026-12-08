@@ -812,6 +812,12 @@ fn boolean(model: &mut Model, id: FeatureId, definition: &Value) -> R<Value> {
         v if v.is_undefined() => Vec::new(),
         v => owner_bodies(model, v)?,
     };
+    // A mesh can't be a tool, or be joined or intersected with the rest (an open one is a sheet, and OCCT crashes
+    // looking for where it meets another).
+    let is_mesh = |b: &usize| model.bodies[*b].shape.is_mesh();
+    if tools.iter().any(is_mesh) || (!per_target && targets.iter().any(is_mesh)) {
+        return Err(regen_error("MESH_NOT_SUPPORTED"));
+    }
     // Sheets intersected with each other make the curves where they meet.
     let all: Vec<usize> = targets.iter().chain(tools.iter()).copied().collect();
     if matches!(kind, BooleanKind::Intersection)
@@ -834,12 +840,7 @@ fn boolean(model: &mut Model, id: FeatureId, definition: &Value) -> R<Value> {
     // split where its bends go, to the rest of the plate this way (batch 013).
     let unify = values::opt_bool(definition, "eraseImprintedEdges")?.unwrap_or(true);
     let grouping = values::opt_bool(definition, "targetsAndToolsNeedGrouping")?.unwrap_or(false);
-    // A mesh among the targets of a cut is cut on its triangles; the other targets go to OCCT. A mesh can't be a
-    // tool, or be joined or intersected with the rest.
-    let is_mesh = |b: &usize| model.bodies[*b].shape.is_mesh();
-    if tools.iter().any(is_mesh) || (!per_target && targets.iter().any(is_mesh)) {
-        return Err(regen_error("MESH_NOT_SUPPORTED"));
-    }
+    // A mesh among the targets of a cut is cut on its triangles; the other targets go to OCCT.
     let (meshes, targets): (Vec<usize>, Vec<usize>) = targets.into_iter().partition(is_mesh);
     if meshes.is_empty() {
         boolean_bodies_with(model, id, kind, per_target, targets, tools, keep_tools, unify, grouping)?;
