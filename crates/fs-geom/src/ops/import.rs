@@ -80,10 +80,11 @@ pub fn import_foreign(model: &mut Model, id: FeatureId, definition: &Value) -> R
 
 /// An uploaded STL: one mesh body, its triangles as the file has them and no surfaces. A mesh every edge of which
 /// two triangles share is a solid, any other a sheet. The file's numbers are taken as millimetres (an STL names no
-/// unit).
+/// unit). The body has a face for each connected piece of the mesh, and no edges or vertices.
 ///
-/// Nothing here is checked against Onshape, which no fixture has import a mesh. The PAPR enclosure
-/// (asib/papr-enclosure-featurescript) derives a scan of its battery, 208 056 triangles, and moves it into place.
+/// The PAPR enclosure (asib/papr-enclosure-featurescript) derives a scan of its battery, 208 056 triangles, and
+/// moves it into place. Onshape has that body as a solid of seven faces, the scan's seven pieces, with no edges or
+/// vertices. No fixture has Onshape import a mesh, so nothing else here is checked against it.
 fn import_mesh(model: &mut Model, id: FeatureId, file: &std::path::Path, scale: f64, y_up: bool) -> R<Value> {
     let bytes = std::fs::read(file).map_err(|_| regen_error("CANNOT_IMPORT_MESH"))?;
     let corners = stl_corners(&bytes).ok_or_else(|| regen_error("CANNOT_IMPORT_MESH"))?;
@@ -116,7 +117,42 @@ fn import_mesh(model: &mut Model, id: FeatureId, file: &std::path::Path, scale: 
         }
     }
     let closed = uses.values().all(|&n| n == 2);
-    let shape = occt::mesh_body(&nodes, &triangles, closed).map_err(occt_error)?;
+    // The pieces: triangles joined through shared nodes, in the order the file first comes to each.
+    let mut group: Vec<u32> = (0..nodes.len() as u32).collect();
+    fn first(group: &mut [u32], mut n: u32) -> u32 {
+        while group[n as usize] != n {
+            group[n as usize] = group[group[n as usize] as usize];
+            n = group[n as usize];
+        }
+        n
+    }
+    for t in &triangles {
+        let a = first(&mut group, t[0]);
+        for &other in &t[1..] {
+            let b = first(&mut group, other);
+            group[b as usize] = a;
+        }
+    }
+    let mut piece_of: std::collections::HashMap<u32, usize> = Default::default();
+    let mut local: Vec<u32> = vec![u32::MAX; nodes.len()];
+    let mut pieces: Vec<(Vec<occt::Vec3>, Vec<[u32; 3]>)> = Vec::new();
+    for t in &triangles {
+        let root = first(&mut group, t[0]);
+        let next = pieces.len();
+        let piece = *piece_of.entry(root).or_insert(next);
+        if piece == pieces.len() {
+            pieces.push(Default::default());
+        }
+        let (piece_nodes, piece_triangles) = &mut pieces[piece];
+        piece_triangles.push(t.map(|n| {
+            if local[n as usize] == u32::MAX {
+                local[n as usize] = piece_nodes.len() as u32;
+                piece_nodes.push(nodes[n as usize]);
+            }
+            local[n as usize]
+        }));
+    }
+    let shape = occt::mesh_body(&pieces, closed).map_err(occt_error)?;
     let info = Info::new(id);
     let new = NewBody::new(shape.clone(), BodyType::of(&shape), info.clone());
     model.add_body(new, &Origins::default(), &info, &|_| None);

@@ -1587,26 +1587,40 @@ void write_step(const ShapeList &shapes, const rust::Vec<rust::String> &names, r
   XCAFApp_Application::GetApplication()->Close(document);
 }
 
-// A body of triangles and no surfaces, as an uploaded mesh (an STL) comes in: one face holding them all, in a
-// closed shell in a solid if `closed`, else in a shell. `nodes` are x, y, z in metres; `triangles` three node
-// indices each, from 0, anticlockwise seen from outside.
-std::unique_ptr<Shape> mesh_body(rust::Slice<const double> nodes, rust::Slice<const uint32_t> triangles, bool closed) {
-  const int node_count = static_cast<int>(nodes.size() / 3), triangle_count = static_cast<int>(triangles.size() / 3);
-  if (node_count < 3 || triangle_count < 1) throw std::invalid_argument("a mesh needs a triangle");
-  Handle(Poly_Triangulation) mesh = new Poly_Triangulation(node_count, triangle_count, Standard_False);
-  for (int i = 0; i < node_count; ++i) mesh->SetNode(i + 1, gp_Pnt(nodes[3 * i], nodes[3 * i + 1], nodes[3 * i + 2]));
-  for (int i = 0; i < triangle_count; ++i) {
-    const uint32_t a = triangles[3 * i], b = triangles[3 * i + 1], c = triangles[3 * i + 2];
-    if (a >= nodes.size() / 3 || b >= nodes.size() / 3 || c >= nodes.size() / 3)
-      throw std::invalid_argument("a mesh triangle names a node that isn't there");
-    mesh->SetTriangle(i + 1, Poly_Triangle(static_cast<int>(a) + 1, static_cast<int>(b) + 1, static_cast<int>(c) + 1));
-  }
+// A body of triangles and no surfaces, as an uploaded mesh (an STL) comes in: a face for each connected piece of
+// the mesh, as Onshape has (seven for the PAPR enclosure's battery scan, a shell and six specks), in a closed shell
+// in a solid if `closed`, else in a shell. Each piece's nodes follow the last's in `nodes`, x, y, z in metres, and
+// its triangles the last's in `triangles`, three of the piece's own node indices each, from 0, anticlockwise seen
+// from outside; `node_counts` and `triangle_counts` say how many each piece has.
+std::unique_ptr<Shape> mesh_body(rust::Slice<const double> nodes, rust::Slice<const uint32_t> node_counts,
+                                 rust::Slice<const uint32_t> triangles, rust::Slice<const uint32_t> triangle_counts,
+                                 bool closed) {
+  if (node_counts.empty() || node_counts.size() != triangle_counts.size())
+    throw std::invalid_argument("a mesh needs a piece, and a count of nodes and of triangles for each");
   BRep_Builder builder;
-  TopoDS_Face face;
-  builder.MakeFace(face, mesh);
   TopoDS_Shell shell;
   builder.MakeShell(shell);
-  builder.Add(shell, face);
+  size_t node = 0, triangle = 0;
+  for (size_t piece = 0; piece < node_counts.size(); ++piece) {
+    const uint32_t node_count = node_counts[piece], triangle_count = triangle_counts[piece];
+    if (node_count < 3 || triangle_count < 1 || 3 * (node + node_count) > nodes.size() ||
+        3 * (triangle + triangle_count) > triangles.size())
+      throw std::invalid_argument("a mesh piece needs a triangle, and its nodes and triangles given");
+    Handle(Poly_Triangulation) mesh =
+        new Poly_Triangulation(static_cast<int>(node_count), static_cast<int>(triangle_count), Standard_False);
+    for (uint32_t i = 0; i < node_count; ++i, ++node)
+      mesh->SetNode(static_cast<int>(i) + 1, gp_Pnt(nodes[3 * node], nodes[3 * node + 1], nodes[3 * node + 2]));
+    for (uint32_t i = 0; i < triangle_count; ++i, ++triangle) {
+      const uint32_t a = triangles[3 * triangle], b = triangles[3 * triangle + 1], c = triangles[3 * triangle + 2];
+      if (a >= node_count || b >= node_count || c >= node_count)
+        throw std::invalid_argument("a mesh triangle names a node that isn't there");
+      mesh->SetTriangle(static_cast<int>(i) + 1,
+                        Poly_Triangle(static_cast<int>(a) + 1, static_cast<int>(b) + 1, static_cast<int>(c) + 1));
+    }
+    TopoDS_Face face;
+    builder.MakeFace(face, mesh);
+    builder.Add(shell, face);
+  }
   if (!closed) return wrap(shell);
   shell.Closed(Standard_True);
   TopoDS_Solid solid;

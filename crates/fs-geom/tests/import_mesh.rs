@@ -21,6 +21,17 @@ function corners(context is Context, q is Query) returns array
     return found;
 }
 
+// A mesh body's counts: solids, faces, edges and vertices, and its volume.
+export function counts(element is string) returns array
+{
+    var context = newContextWithDefaults(millimeter);
+    opImportForeign(context, makeId("import"), { "blobData" : { "elementId" : element } });
+    const mesh = qCreatedBy(makeId("import"), EntityType.BODY);
+    return [size(evaluateQuery(context, qBodyType(mesh, BodyType.SOLID))), size(evaluateQuery(context, qOwnedByBody(mesh, EntityType.FACE))),
+        size(evaluateQuery(context, qOwnedByBody(mesh, EntityType.EDGE))), size(evaluateQuery(context, qOwnedByBody(mesh, EntityType.VERTEX))),
+        roundToPrecision(evVolume(context, { "entities" : mesh }) / millimeter ^ 3, 3)];
+}
+
 export function probe(element is string) returns array
 {
     var context = newContextWithDefaults(millimeter);
@@ -102,6 +113,10 @@ fn binary_stl(triangles: &[[[f32; 3]; 3]]) -> Vec<u8> {
 }
 
 fn probe(name: &str, stl: Vec<u8>) -> String {
+    run(name, "probe", stl)
+}
+
+fn run(name: &str, function: &'static str, stl: Vec<u8>) -> String {
     let name = name.to_string();
     run_with_large_stack(move || {
         let file = std::env::temp_dir().join(format!("fs_engine_{name}_{}.stl", std::process::id()));
@@ -110,7 +125,7 @@ fn probe(name: &str, stl: Vec<u8>) -> String {
         let mut engine = fs_geom::engine();
         let module = engine.load_source("import_mesh.fs", SOURCE).unwrap();
         let found = engine
-            .eval(module, &format!("toString(probe(\"{name}\"))"))
+            .eval(module, &format!("toString({function}(\"{name}\"))"))
             .map(|v| v.as_str().unwrap_or_default().to_string())
             .map_err(|e| format!("{e:?}"));
         std::fs::remove_file(&file).ok();
@@ -140,4 +155,14 @@ fn an_open_mesh_is_a_sheet() {
     // The block without one of its top's triangles.
     let open: Vec<[[f32; 3]; 3]> = BLOCK.iter().copied().enumerate().filter(|(i, _)| *i != 2).map(|(_, t)| t).collect();
     assert_eq!(probe("mesh_open", binary_stl(&open)), "[ 0 , 1 , [ 0 , 0 , 0 , 10 , 20 , 30 ] ]");
+}
+
+#[test]
+fn a_mesh_has_a_face_for_each_piece() {
+    // The block, and the block again 50 along x: one solid of two faces, with no edges or vertices. Onshape has the
+    // PAPR enclosure's battery scan, a mesh in seven pieces, as one solid of seven faces, no edges and no vertices.
+    let mut two = BLOCK.to_vec();
+    two.extend(BLOCK.iter().map(|t| t.map(|p| [p[0] + 50.0, p[1], p[2]])));
+    assert_eq!(run("mesh_two", "counts", binary_stl(&two)), "[ 1 , 2 , 0 , 0 , 12000 ]");
+    assert_eq!(run("mesh_one", "counts", binary_stl(&BLOCK)), "[ 1 , 1 , 0 , 0 , 6000 ]");
 }
