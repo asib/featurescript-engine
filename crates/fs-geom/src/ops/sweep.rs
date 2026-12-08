@@ -2435,6 +2435,15 @@ pub fn loft(model: &mut Model, id: FeatureId, definition: &Value) -> R<Value> {
             return Ok(Value::UNDEFINED);
         }
     }
+    // A circle drawn as arcs is a circle, not a smooth profile of several edges: two such off each other's axes are
+    // joined as two circles are.
+    if ends.iter().all(Option::is_none) && !has_guides && wires.iter().any(|w| w.sub_shapes(ShapeKind::Edge).len() > 1) {
+        if let Some(started) = offset_circles_started(&wires)? {
+            let op = occt::loft_as_given(&started, solid).map_err(|_| regen_error("LOFT_FAILED"))?;
+            add_lofted(model, &id, &op, solid, &wires)?;
+            return Ok(Value::UNDEFINED);
+        }
+    }
     // A smooth profile (a slot, an ellipse) to a circle: one periodic side (batch 187 c012, c013).
     if wires.len() == 2 && ends.iter().all(Option::is_none) && !has_guides {
         // The second profile shared out from the first's start where either could be (two ellipses).
@@ -2546,18 +2555,34 @@ fn offset_circles_started(wires: &[Shape]) -> R<Option<Vec<Shape>>> {
     let [first, second] = wires else { return Ok(None) };
     let mut circles = Vec::new();
     for wire in [first, second] {
+        // A whole circle: one edge that ends where it starts, or arcs of one circle that go all the way round.
+        // Onshape lofts a circle drawn as four arcs as the circle: its loft has one edge there, and the same
+        // volume as from a circle drawn whole (asked in a FeatureScript evaluation, 2026-12-08).
         let edges = wire.sub_shapes(ShapeKind::Edge);
-        let [edge] = &edges[..] else { return Ok(None) };
-        if edge.curve_type().ok() != Some(occt::CurveType::Circle) {
+        let mut circle: Option<occt::Conic> = None;
+        let mut round = 0.0;
+        for edge in &edges {
+            if edge.curve_type().ok() != Some(occt::CurveType::Circle) {
+                return Ok(None);
+            }
+            let arc = edge.curve_definition().map_err(occt_error)?;
+            if let Some(c) = &circle {
+                let same = norm(sub(arc.frame.origin, c.frame.origin)) < 1e-9
+                    && norm(cross(arc.frame.normal, c.frame.normal)) < 1e-9
+                    && (arc.radius1 - c.radius1).abs() < 1e-9;
+                if !same {
+                    return Ok(None);
+                }
+            } else {
+                circle = Some(arc);
+            }
+            round += edge.length().map_err(occt_error)?;
+        }
+        let Some(circle) = circle else { return Ok(None) };
+        if (round - 2.0 * std::f64::consts::PI * circle.radius1).abs() > 1e-9 {
             return Ok(None);
         }
-        // A whole circle: it ends where it starts.
-        let ends = [0.0, 1.0].map(|t| edge.edge_tangent(t, false).map(|a| a.origin));
-        let [Ok(a), Ok(b)] = ends else { return Ok(None) };
-        if norm(sub(a, b)) > 1e-9 {
-            return Ok(None);
-        }
-        circles.push(edge.curve_definition().map_err(occt_error)?);
+        circles.push(circle);
     }
     let normal = circles[0].frame.normal;
     let between = sub(circles[1].frame.origin, circles[0].frame.origin);
