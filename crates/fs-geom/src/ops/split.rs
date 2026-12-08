@@ -112,7 +112,8 @@ pub fn split_part(model: &mut Model, id: FeatureId, definition: &Value) -> R<Val
         // as before: the first keeps the body's id and place.
         let apart = kind == ShapeKind::Solid && kept.len() > 1;
         let ordered = if apart {
-            super::pieces_in_order(&body, kept.iter().map(|(piece, _)| piece.clone()).collect())
+            let images = |face: &Shape| op.modified(face);
+            super::pieces_in_order(&body, kept.iter().map(|(piece, _)| piece.clone()).collect(), &images)
         } else {
             kept.iter().map(|(piece, _)| piece.clone()).collect()
         };

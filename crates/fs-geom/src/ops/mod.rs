@@ -526,15 +526,32 @@ fn in_order_made(model: &mut Model) {
 /// of parts of its faces and of cuts (a middle, a corner); and each lot in the order their boxes start, by x, then
 /// y, then z. Which piece Onshape puts first follows from how its kernel hands down the body's faces, which isn't
 /// known; this rule gives the fourteen orders above.
-pub(crate) fn pieces_in_order(body: &crate::model::Body, pieces: Vec<Shape>) -> Vec<Shape> {
+pub(crate) fn pieces_in_order(body: &crate::model::Body, pieces: Vec<Shape>, images: &dyn Fn(&Shape) -> Vec<Shape>) -> Vec<Shape> {
     if pieces.len() < 2 {
         return pieces;
     }
+    // A face of the body is whole in a piece that has the face itself, or has the one face the operation made of
+    // it with all its area (an operation rerun at another scale hands back copies of the faces it left alone).
+    let whole_faces: Vec<(Shape, f64)> = body
+        .faces
+        .iter()
+        .filter_map(|f| {
+            let made = images(&f.shape);
+            match &made[..] {
+                [] => Some((f.shape.clone(), f64::NAN)),
+                [one] => {
+                    let (was, is) = (f.shape.area().ok()?, one.area().ok()?);
+                    ((was - is).abs() <= 1e-9 * was.abs()).then(|| (one.clone(), is))
+                }
+                _ => None,
+            }
+        })
+        .collect();
     let mut keyed: Vec<(bool, [f64; 3], Shape)> = pieces
         .into_iter()
         .map(|piece| {
             let faces = piece.sub_shapes(ShapeKind::Face);
-            let only_parts = !body.faces.iter().any(|f| faces.iter().any(|g| g.is_same(&f.shape)));
+            let only_parts = !whole_faces.iter().any(|(f, _)| faces.iter().any(|g| g.is_same(f)));
             let corner = piece.bounding_box(false).map_or([0.0; 3], |b| [b.min.x, b.min.y, b.min.z]);
             (only_parts, corner, piece)
         })
@@ -1206,7 +1223,8 @@ fn boolean_bodies_with(
         for (owner, pieces) in apart.into_iter().enumerate() {
             let body = &input_bodies[owner];
             let whole = pieces.len() == 1;
-            for (n, piece) in pieces_in_order(body, pieces).into_iter().enumerate() {
+            let images = |face: &Shape| op.modified(face);
+            for (n, piece) in pieces_in_order(body, pieces, &images).into_iter().enumerate() {
                 results.push((piece, body.clone(), (n == 0).then_some(body.tid), whole, origins.clone()));
             }
         }
