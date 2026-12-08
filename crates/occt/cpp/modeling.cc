@@ -275,7 +275,8 @@ std::unique_ptr<Operation> transform_op(const Shape &s, const Transform &t) {
     check_done(maker, "transform");
     op->history = new BRepTools_History(arguments, maker);
     op->result = maker.Shape();
-    if (trsf.IsNegative()) {
+    // (A mesh has no surfaces to put right, and OCCT crashes looking for them.)
+    if (trsf.IsNegative() && !is_mesh(s.shape)) {
       // A mirror leaves surfaces with left-handed axes, which won't merge with coplanar neighbours (a sheet
       // metal tab turned over onto its wall, batch 013): make them right-handed, keeping where everything went.
       BRepTools_Modifier modifier(op->result, new ShapeCustom_DirectModification);

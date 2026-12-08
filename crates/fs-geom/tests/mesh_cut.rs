@@ -88,6 +88,19 @@ export function twice(element is string) returns array
     return found;
 }
 
+// The mesh mirrored across the plane x = 0, then cut off at z 12.5.
+export function mirrored(element is string) returns array
+{
+    var context = newContextWithDefaults(millimeter);
+    opImportForeign(context, makeId("import"), { "blobData" : { "elementId" : element } });
+    const mesh = qCreatedBy(makeId("import"), EntityType.BODY);
+    opTransform(context, makeId("mirror"), { "bodies" : mesh, "transform" : mirrorAcross(plane(vector(0, 0, 0) * millimeter, vector(1, 0, 0))) });
+    var found = [measured(context, mesh)];
+    fCuboid(context, makeId("tool"), { "corner1" : vector(-50, -50, 12.5) * millimeter, "corner2" : vector(50, 50, 50) * millimeter });
+    opBoolean(context, makeId("cut"), { "tools" : qCreatedBy(makeId("tool"), EntityType.BODY), "targets" : mesh, "operationType" : BooleanOperationType.SUBTRACTION });
+    return append(found, measured(context, mesh));
+}
+
 // The mesh cut by a cylinder along z, and by a block while a solid block is cut by the same tool, which is kept.
 export function others(element is string) returns array
 {
@@ -248,6 +261,16 @@ fn a_tool_inside_a_mesh_s_material_leaves_a_void_or_itself() {
     assert_eq!(
         run("cut_core", "cut(MESH, [2, 2, 2], [8, 12, 12], true)".into(), plain()),
         "[ 1 , 6 , 2 , 2 , 2 , 8 , 12 , 12 , 600 , 1 ]"
+    );
+}
+
+#[test]
+fn a_mirrored_mesh_is_a_mesh_still() {
+    // Mirrored across x = 0, the block lies from x -10 to 0 with its volume; cut off at z 12.5 it is the lower part.
+    // (Mirroring a mesh crashed: OCCT was asked to put its surfaces' axes right, and a mesh has no surfaces.)
+    assert_eq!(
+        run("cut_mirrored", "mirrored(MESH)".into(), plain()),
+        "[ [ 1 , 1 , -10 , 0 , 0 , 0 , 20 , 30 , 6000 ] , [ 1 , 2 , -10 , 0 , 0 , 0 , 20 , 12.5 , 2500 ] ]"
     );
 }
 
