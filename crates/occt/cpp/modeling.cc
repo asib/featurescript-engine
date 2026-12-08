@@ -4098,6 +4098,33 @@ struct WireRun {
       total += length;
     }
   }
+  // Whether the wire is one closed curve: a single edge, or edges that run into each other with next to no change
+  // of direction or of curvature, as the arcs a circle was split into do. (A slot's lines and arcs change
+  // curvature where they meet, and stay the several edges they are.)
+  bool one_curve() const {
+    if (pieces.size() == 1) return true;
+    // A piece's direction and curvature at its start or its end, the way the wire runs.
+    const auto bend = [](const Piece &p, bool at_end) {
+      const double t = at_end != p.reversed ? p.curve.LastParameter() : p.curve.FirstParameter();
+      gp_Pnt point;
+      gp_Vec d1, d2;
+      p.curve.D2(t, point, d1, d2);
+      const double speed = d1.Magnitude();
+      if (speed < 1e-12) return std::make_pair(gp_Vec(), gp_Vec());
+      const gp_Vec along = (p.reversed ? -d1 : d1) / speed;
+      return std::make_pair(along, (d2 - along * d2.Dot(along)) / (speed * speed));
+    };
+    for (size_t i = 0; i < pieces.size(); ++i) {
+      const auto [out, out_bend] = bend(pieces[i], true);
+      const auto [in, in_bend] = bend(pieces[(i + 1) % pieces.size()], false);
+      if (out.Magnitude() < 0.5 || in.Magnitude() < 0.5) return false;
+      // The pieces of a lofted face's rim meet only as well as the loft's patches do: within a milliradian, and
+      // a part in three hundred of their curvature, on the duct's bore.
+      if ((out - in).Magnitude() > 5e-3) return false;
+      if ((out_bend - in_bend).Magnitude() > 2e-2 * std::max(out_bend.Magnitude(), in_bend.Magnitude()) + 1e-9) return false;
+    }
+    return true;
+  }
   // The point a fraction of the way along.
   gp_Pnt at(double fraction) const {
     double d = fraction * total;
@@ -4189,7 +4216,10 @@ struct QuarterSpline {
 // square to v (tangent to the profile's plane), the magnitude times the chord's part there. On a profile of several
 // edges the derivative goes from its value at one vertex to the next as 3t² − 2t³; on a profile of one closed edge
 // it is the chord's at each point along v, and square to v the periodic cubic spline through its values a quarter
-// of the way round each time. OCCT's loft matches the profiles' edges; along them the sides' rows are cubic Hermite
+// of the way round each time. A profile whose edges are the pieces of one closed curve (a circle that an earlier
+// loft left as four arcs) is that curve, not the edges: the PAPR enclosure's outlet duct matches a passage to the
+// bore beside it round such a circle, and Onshape's passage follows the bore's slope all the way round (-6.2° a
+// twelfth of the way, where going from one arc's end to the next gave -4.0° and a passage 0.03 mm narrower). OCCT's loft matches the profiles' edges; along them the sides' rows are cubic Hermite
 // fits of 64 spans (as Onshape's profiles are).
 std::unique_ptr<Operation> loft_clamped_op(const ShapeList &wires, bool solid, Vec3 start_dir, double start_mag,
                                            bool start_tangent, const ShapeList &start_faces, bool start_curvature,
@@ -4554,7 +4584,7 @@ std::unique_ptr<Operation> loft_clamped_op(const ShapeList &wires, bool solid, V
     if (!end.active) continue;
     Field &f = fields[which];
     f.run = std::make_unique<WireRun>(TopoDS::Wire(wires.shapes[end.profile]));
-    f.closed_curve = f.run->pieces.size() == 1;
+    f.closed_curve = f.run->one_curve();
     gp_Vec values[4];
     for (int k = 0; k < 4; ++k) values[k] = from_chord(end, chord_at(end, f.run->at(k / 4.0)));
     f.quarters = std::make_unique<QuarterSpline>(values);
