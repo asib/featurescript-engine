@@ -463,6 +463,7 @@ mod ffi {
             closed: bool,
         ) -> Result<UniquePtr<Shape>>;
         fn shape_is_mesh(s: &Shape) -> bool;
+        fn mesh_cut(mesh: &Shape, tool: &Shape, keep_inside: bool) -> Result<UniquePtr<Shape>>;
     }
 }
 
@@ -1690,6 +1691,13 @@ pub fn mesh_body(pieces: &[(Vec<Vec3>, Vec<[u32; 3]>)], closed: bool) -> Result<
     let triangles: Vec<u32> = pieces.iter().flat_map(|(_, triangles)| triangles).flatten().copied().collect();
     let triangle_counts: Vec<u32> = pieces.iter().map(|(_, triangles)| triangles.len() as u32).collect();
     Ok(Shape::new(ffi::mesh_body(&nodes, &node_counts, &triangles, &triangle_counts, closed)?))
+}
+
+/// A mesh body without what lies inside `tool`, or (`keep_inside`) with only that: a body of triangles, with a
+/// face for each piece of the mesh left and a flat face for each cut one of the tool's faces made. The result has
+/// no faces when nothing is left. Fails unless the tool is a convex solid with flat faces.
+pub fn mesh_cut(mesh: &Shape, tool: &Shape, keep_inside: bool) -> Result<Shape> {
+    Ok(Shape::new(ffi::mesh_cut(&mesh.0, &tool.0, keep_inside)?))
 }
 
 impl Vec3 {

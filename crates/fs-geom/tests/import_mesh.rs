@@ -2,9 +2,9 @@
 //! (asib/papr-enclosure-featurescript) derives a scan of its battery, 208 056 triangles, and moves it into place
 //! beside the case; `opImportForeign` read every upload as STEP, so the battery couldn't be brought in.
 //!
-//! A mesh is measured, moved, copied and deleted. An operation that works on surfaces refuses one
-//! (`MESH_NOT_SUPPORTED`): OCCT crashes cutting a body that has none. None of this is checked against Onshape, which
-//! no fixture has import a mesh; Onshape itself cuts and joins meshes.
+//! A mesh is measured, moved, copied and deleted, and a block cuts one (`mesh_cut.rs`). An operation that works on
+//! surfaces refuses one (`MESH_NOT_SUPPORTED`): OCCT crashes cutting a body that has none. None of this is checked
+//! against Onshape, which no fixture has import a mesh; Onshape itself cuts with meshes and joins them.
 
 use fs_interp::run_with_large_stack;
 
@@ -50,12 +50,13 @@ export function probe(element is string) returns array
     found = append(found, corners(context, mesh));
     found = append(found, corners(context, copy));
     found = append(found, roundToPrecision(evVolume(context, { "entities" : copy }) / millimeter ^ 3, 3));
-    // A block through the mesh: cutting the mesh with it is refused, and a point inside both finds only the block.
+    // A block through the mesh: cutting the block with the mesh is refused, and a point inside both finds only the
+    // block.
     fCuboid(context, makeId("tool"), { "corner1" : vector(5, -5, 10) * millimeter, "corner2" : vector(50, 50, 20) * millimeter });
     var refused = "";
     try silent
     {
-        opBoolean(context, makeId("cut"), { "tools" : qCreatedBy(makeId("tool"), EntityType.BODY), "targets" : mesh, "operationType" : BooleanOperationType.SUBTRACTION });
+        opBoolean(context, makeId("cut"), { "tools" : mesh, "targets" : qCreatedBy(makeId("tool"), EntityType.BODY), "operationType" : BooleanOperationType.SUBTRACTION });
     }
     catch (e)
     {
@@ -135,8 +136,8 @@ fn run(name: &str, function: &'static str, stl: Vec<u8>) -> String {
 }
 
 // One solid, the block's box and volume; the box moved 3 back, and the copy's a quarter turn on with the same
-// volume; the cut refused; the point found in the cutting block alone; and with the mesh deleted, its copy and the
-// block left.
+// volume; the cut with the mesh refused; the point found in the block alone; and with the mesh deleted, its copy
+// and the block left.
 const CLOSED: &str = "[ 1 , 0 , [ 0 , 0 , 0 , 10 , 20 , 30 ] , 6000 , [ 0 , -3 , 0 , 10 , 17 , 30 ] , \
                       [ -17 , 0 , 0 , 3 , 10 , 30 ] , 6000 , MESH_NOT_SUPPORTED , 1 , 2 ]";
 
