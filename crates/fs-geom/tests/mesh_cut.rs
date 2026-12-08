@@ -51,6 +51,23 @@ export function cut(element is string, corner1 is array, corner2 is array, insid
     return append(found, size(evaluateQuery(context, qBodyType(qEverything(EntityType.BODY), BodyType.SOLID))));
 }
 
+// The mesh cut off at z 12.5 by a tool made of two blocks joined side by side with the edges between them left
+// in, so that four of its sides are two faces each.
+export function splitTool(element is string) returns array
+{
+    var context = newContextWithDefaults(millimeter);
+    opImportForeign(context, makeId("import"), { "blobData" : { "elementId" : element } });
+    const mesh = qCreatedBy(makeId("import"), EntityType.BODY);
+    fCuboid(context, makeId("left"), { "corner1" : vector(-50, -50, 12.5) * millimeter, "corner2" : vector(4, 50, 50) * millimeter });
+    fCuboid(context, makeId("right"), { "corner1" : vector(4, -50, 12.5) * millimeter, "corner2" : vector(50, 50, 50) * millimeter });
+    opBoolean(context, makeId("join"), { "tools" : qUnion([qCreatedBy(makeId("left"), EntityType.BODY), qCreatedBy(makeId("right"), EntityType.BODY)]),
+                "operationType" : BooleanOperationType.UNION, "eraseImprintedEdges" : false });
+    const tool = qCreatedBy(makeId("left"), EntityType.BODY);
+    const sides = size(evaluateQuery(context, qOwnedByBody(tool, EntityType.FACE)));
+    opBoolean(context, makeId("cut"), { "tools" : tool, "targets" : mesh, "operationType" : BooleanOperationType.SUBTRACTION });
+    return [sides, measured(context, mesh)];
+}
+
 // The mesh cut by a cylinder along z, and by a block while a solid block is cut by the same tool, which is kept.
 export function others(element is string) returns array
 {
@@ -179,6 +196,12 @@ fn a_cut_through_a_hollow_mesh_leaves_a_ring() {
         run("cut_hollow", "cut(MESH, [-50, -50, 15], [50, 50, 50], false)".into(), hollow),
         "[ 1 , 3 , 0 , 0 , 0 , 10 , 20 , 15 , 2800 , 1 ]"
     );
+}
+
+#[test]
+fn a_tool_s_faces_in_one_plane_cut_once() {
+    // The tool's ten faces make six sides; the cut at z 12.5 is capped once, not once for each face there.
+    assert_eq!(run("cut_split_tool", "splitTool(MESH)".into(), plain()), "[ 10 , [ 1 , 2 , 0 , 0 , 0 , 10 , 20 , 12.5 , 2500 ] ]");
 }
 
 #[test]

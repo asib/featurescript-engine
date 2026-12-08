@@ -35,11 +35,11 @@ namespace occt {
 
 namespace {
 
-// The side of a plane with `normal . p <= offset` is the tool's.
+// The side of a plane with `normal . p <= offset` is the tool's. `faces` are the tool's faces in that plane.
 struct Side {
   gp_XYZ normal;
   double offset;
-  TopoDS_Face face;
+  TopoDS_Compound faces;
 };
 
 struct Triangle {
@@ -152,7 +152,18 @@ std::vector<Side> sides_of(const TopoDS_Shape &tool) {
     const gp_Pln plane = surface.Plane();
     gp_XYZ normal = plane.XAxis().Direction().XYZ().Crossed(plane.YAxis().Direction().XYZ());
     if (face.Current().Orientation() == TopAbs_REVERSED) normal.Reverse();
-    sides.push_back({normal, normal.Dot(plane.Location().XYZ()), TopoDS::Face(face.Current())});
+    const double offset = normal.Dot(plane.Location().XYZ());
+    // Faces in one plane are one side: clipped against once, and capped once.
+    Side *same = nullptr;
+    for (Side &side : sides)
+      if ((side.normal - normal).Modulus() < 1e-9 && std::abs(side.offset - offset) < 1e-9) same = &side;
+    if (same == nullptr) {
+      TopoDS_Compound faces;
+      BRep_Builder().MakeCompound(faces);
+      sides.push_back({normal, offset, faces});
+      same = &sides.back();
+    }
+    BRep_Builder().Add(same->faces, face.Current());
   }
   if (sides.size() < 4) throw std::invalid_argument("a mesh is cut only by a solid tool");
   for (TopExp_Explorer vertex(tool, TopAbs_VERTEX); vertex.More(); vertex.Next()) {
@@ -267,7 +278,7 @@ void cap(Cutting &cutting, const std::vector<std::vector<int>> &rings, int side,
     // Some of the section lies past the tool's face: keep what the face covers.
     gp_Trsf up;
     up.SetScale(gp_Pnt(0, 0, 0), scale);
-    const TopoDS_Shape face = BRepBuilderAPI_Transform(on.face, up, Standard_True).Shape();
+    const TopoDS_Shape face = BRepBuilderAPI_Transform(on.faces, up, Standard_True).Shape();
     BRepAlgoAPI_Common common(faces, face);
     if (!common.IsDone()) throw std::invalid_argument("a mesh's section couldn't be trimmed to the tool's face");
     capping = common.Shape();
