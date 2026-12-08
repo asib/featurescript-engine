@@ -51,6 +51,56 @@ export function cut(element is string, corner1 is array, corner2 is array, insid
     return append(found, size(evaluateQuery(context, qBodyType(qEverything(EntityType.BODY), BodyType.SOLID))));
 }
 
+// The mesh cut off at z 12.5 by a tool made of two blocks joined side by side with the edges between them left
+// in, so that four of its sides are two faces each.
+export function splitTool(element is string) returns array
+{
+    var context = newContextWithDefaults(millimeter);
+    opImportForeign(context, makeId("import"), { "blobData" : { "elementId" : element } });
+    const mesh = qCreatedBy(makeId("import"), EntityType.BODY);
+    fCuboid(context, makeId("left"), { "corner1" : vector(-50, -50, 12.5) * millimeter, "corner2" : vector(4, 50, 50) * millimeter });
+    fCuboid(context, makeId("right"), { "corner1" : vector(4, -50, 12.5) * millimeter, "corner2" : vector(50, 50, 50) * millimeter });
+    opBoolean(context, makeId("join"), { "tools" : qUnion([qCreatedBy(makeId("left"), EntityType.BODY), qCreatedBy(makeId("right"), EntityType.BODY)]),
+                "operationType" : BooleanOperationType.UNION, "eraseImprintedEdges" : false });
+    const tool = qCreatedBy(makeId("left"), EntityType.BODY);
+    const sides = size(evaluateQuery(context, qOwnedByBody(tool, EntityType.FACE)));
+    opBoolean(context, makeId("cut"), { "tools" : tool, "targets" : mesh, "operationType" : BooleanOperationType.SUBTRACTION });
+    return [sides, measured(context, mesh)];
+}
+
+// The mesh cut off at z 12.5, then cut again: by a block across x 5, and by a block that reaches nothing. After
+// each: the mesh measured, and how many faces the cut made.
+export function twice(element is string) returns array
+{
+    var context = newContextWithDefaults(millimeter);
+    opImportForeign(context, makeId("import"), { "blobData" : { "elementId" : element } });
+    const mesh = qCreatedBy(makeId("import"), EntityType.BODY);
+    var found = [];
+    var k = 0;
+    for (var corners in [[vector(-50, -50, 12.5), vector(50, 50, 50)], [vector(5, -50, -50), vector(50, 50, 50)], [vector(40, 40, 40), vector(50, 50, 50)]])
+    {
+        fCuboid(context, makeId("tool" ~ k), { "corner1" : corners[0] * millimeter, "corner2" : corners[1] * millimeter });
+        opBoolean(context, makeId("cut" ~ k), { "tools" : qCreatedBy(makeId("tool" ~ k), EntityType.BODY), "targets" : mesh, "operationType" : BooleanOperationType.SUBTRACTION });
+        found = append(found, measured(context, mesh));
+        found = append(found, size(evaluateQuery(context, qCreatedBy(makeId("cut" ~ k), EntityType.FACE))));
+        k += 1;
+    }
+    return found;
+}
+
+// The mesh mirrored across the plane x = 0, then cut off at z 12.5.
+export function mirrored(element is string) returns array
+{
+    var context = newContextWithDefaults(millimeter);
+    opImportForeign(context, makeId("import"), { "blobData" : { "elementId" : element } });
+    const mesh = qCreatedBy(makeId("import"), EntityType.BODY);
+    opTransform(context, makeId("mirror"), { "bodies" : mesh, "transform" : mirrorAcross(plane(vector(0, 0, 0) * millimeter, vector(1, 0, 0))) });
+    var found = [measured(context, mesh)];
+    fCuboid(context, makeId("tool"), { "corner1" : vector(-50, -50, 12.5) * millimeter, "corner2" : vector(50, 50, 50) * millimeter });
+    opBoolean(context, makeId("cut"), { "tools" : qCreatedBy(makeId("tool"), EntityType.BODY), "targets" : mesh, "operationType" : BooleanOperationType.SUBTRACTION });
+    return append(found, measured(context, mesh));
+}
+
 // The mesh cut by a cylinder along z, and by a block while a solid block is cut by the same tool, which is kept.
 export function others(element is string) returns array
 {
@@ -178,6 +228,49 @@ fn a_cut_through_a_hollow_mesh_leaves_a_ring() {
     assert_eq!(
         run("cut_hollow", "cut(MESH, [-50, -50, 15], [50, 50, 50], false)".into(), hollow),
         "[ 1 , 3 , 0 , 0 , 0 , 10 , 20 , 15 , 2800 , 1 ]"
+    );
+}
+
+#[test]
+fn a_tool_s_faces_in_one_plane_cut_once() {
+    // The tool's ten faces make six sides; the cut at z 12.5 is capped once, not once for each face there.
+    assert_eq!(run("cut_split_tool", "splitTool(MESH)".into(), plain()), "[ 10 , [ 1 , 2 , 0 , 0 , 0 , 10 , 20 , 12.5 , 2500 ] ]");
+}
+
+#[test]
+fn a_mesh_cut_once_is_cut_again() {
+    // Off at z 12.5: the mesh and the flat cut, both made by the cut. Then across x 5: the first cut's face stays
+    // a face, half of it, beside the mesh's and the new cut's, 5 x 20 x 12.5. Then a tool that reaches nothing: the
+    // body as it was, and no face made. (The flat cut shares its corners with the mesh round it: without that the
+    // second cut found the body open and was refused.)
+    assert_eq!(
+        run("cut_twice", "twice(MESH)".into(), plain()),
+        "[ [ 1 , 2 , 0 , 0 , 0 , 10 , 20 , 12.5 , 2500 ] , 2 , [ 1 , 3 , 0 , 0 , 0 , 5 , 20 , 12.5 , 1250 ] , 3 , \
+         [ 1 , 3 , 0 , 0 , 0 , 5 , 20 , 12.5 , 1250 ] , 0 ]"
+    );
+}
+
+#[test]
+fn a_tool_inside_a_mesh_s_material_leaves_a_void_or_itself() {
+    // A block wholly inside the mesh, 6 x 10 x 10: cut out, the mesh has a void, the block's six sides facing in;
+    // kept, the block itself is left.
+    assert_eq!(
+        run("cut_void", "cut(MESH, [2, 2, 2], [8, 12, 12], false)".into(), plain()),
+        "[ 1 , 7 , 0 , 0 , 0 , 10 , 20 , 30 , 5400 , 1 ]"
+    );
+    assert_eq!(
+        run("cut_core", "cut(MESH, [2, 2, 2], [8, 12, 12], true)".into(), plain()),
+        "[ 1 , 6 , 2 , 2 , 2 , 8 , 12 , 12 , 600 , 1 ]"
+    );
+}
+
+#[test]
+fn a_mirrored_mesh_is_a_mesh_still() {
+    // Mirrored across x = 0, the block lies from x -10 to 0 with its volume; cut off at z 12.5 it is the lower part.
+    // (Mirroring a mesh crashed: OCCT was asked to put its surfaces' axes right, and a mesh has no surfaces.)
+    assert_eq!(
+        run("cut_mirrored", "mirrored(MESH)".into(), plain()),
+        "[ [ 1 , 1 , -10 , 0 , 0 , 0 , 20 , 30 , 6000 ] , [ 1 , 2 , -10 , 0 , 0 , 0 , 20 , 12.5 , 2500 ] ]"
     );
 }
 
